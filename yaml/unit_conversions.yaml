@@ -1,0 +1,41 @@
+# All unit conversions should be listed here
+# The outer key is the unit to convert from
+# The inner key is the unit to convert to
+# The number is the number which the value, x, should be multiplied with to convert from the outer
+# key  to the inner key, e.g. y pa = 133.3224*x mmhg
+
+
+'MG/DL':
+    'mg/dL': 1
+    'g/dL': 0.001
+
+'mg/dL':
+    'g/dL': 0.001
+
+FT:
+    ft: 1
+    M: 0.3048 
+
+OZ:
+    KG: 0.028349523125
+    
+KG:
+    OZ: 35.27396195
+
+'mmol/L':
+    'mEq/L': 1
+
+'MMOL/L':
+    'mEq/L': 1
+
+'MEQ/L':
+    'mEq/L': 1
+
+'G/DL':
+    'g/dL': 1
+
+'THOUS/MCL':
+    'K/µL': 1
+
+'THOUS/ CU MM':
+    'K/µL': 1

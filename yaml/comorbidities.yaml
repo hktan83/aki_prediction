@@ -1,0 +1,37 @@
+# Comorbidity definitions derived from patient_coding (ICD-10-CM diagnosis codes).
+# icd10_pattern is matched against ref_bill_code via PostgreSQL regex (~).
+# Validated against real patient_coding data on 2026-07-17.
+
+comorbidities:
+  -
+    name: hypertension
+    full_name: 'Hypertension'
+    icd10_pattern: '^I1[0-5]'
+  -
+    name: arrhythmia
+    full_name: 'Arrhythmia'
+    icd10_pattern: '^I4[7-9]'
+  -
+    name: ischemic_heart_disease
+    full_name: 'Ischemic Heart Disease'
+    icd10_pattern: '^I2[0-5]'
+  -
+    name: heart_failure
+    full_name: 'Heart Failure'
+    icd10_pattern: '^I50'
+  -
+    name: diabetes
+    full_name: 'Diabetes Mellitus'
+    icd10_pattern: '^E0[89]|^E1[0-3]'
+  -
+    name: lung_disease
+    full_name: 'Chronic Lung Disease'
+    icd10_pattern: '^J4[0-7]'
+  -
+    name: kidney_disease
+    full_name: 'Chronic Kidney Disease'
+    icd10_pattern: '^N18'
+  -
+    name: smoking_status
+    full_name: 'Smoking History'
+    icd10_pattern: '^F17|^Z72\.0|^Z87\.891'

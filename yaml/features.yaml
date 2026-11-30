@@ -1,0 +1,145 @@
+
+# =============================================================================
+# features.yaml
+#
+# Feature definitions for the AKI Prediction Project.
+#
+# Each feature contains:
+#   name          : Internal feature name
+#   full_name     : Human-readable feature name
+#   domain        : Clinical feature domain
+#   source_table  : Source Pandas table
+#   source_column : Source Pandas column(s)
+#   source_values : Source values used for identification
+#   transform     : Transformation applied to source values
+#   data_type     : continuous | binary | categorical | datetime | text
+#   unit          : Unit of measurement
+#   norm_range    : Normal range
+# =============================================================================
+
+###############################################################################
+# Demographics
+###############################################################################
+
+demographics:
+  -
+    name: age
+    full_name: Age
+    domain: demographics
+    source_table: patient_information
+    source_column: BIRTH_DATE
+    source_values: null
+    transform: numeric
+    data_type: continuous
+    unit: years
+    norm_range: [18,90]
+
+  -
+    name: sex
+    full_name: Sex
+    domain: demographics
+    source_table: patient_information
+    source_column: SEX
+    source_values: [Male, Female]
+    transform: sex
+    data_type: binary
+    unit: null
+    norm_range: null
+
+  -
+    name: height_m
+    full_name: Height
+    domain: demographics
+    source_table: patient_information
+    source_column: HEIGHT
+    source_values: null
+    data_type: continuous
+    unit: m
+    norm_range: null
+  - 
+    name: weight_kg
+    full_name: Weight
+    domain: demographics
+    source_table: dataset_summary
+    source_column: WEIGHT
+    source_values: null
+    transform: numeric
+    data_type: continuous
+    unit: kg
+    norm_range: null
+  - 
+    name: bmi
+    full_name: Body Mass Index
+    domain: demographics
+    source_table: dataset_summary
+    source_column: BMI
+    source_values: null
+    transform: bmi
+    data_type: continuous
+    unit: kg/m2
+    norm_range: null
+  -
+    name: pat_asa
+    full_name: ASA Physical Status
+    domain: demographics
+    source_table: patient_information
+    source_column: ASA_RATING_C
+    source_values: [1, 2, 3, 4, 5, 6]
+    data_type: categorical
+    unit: null
+    norm_range: null
+
+###############################################################################
+# Outcome
+###############################################################################
+outcomes:
+  -
+    name: mortality
+    full_name: In-hospital Mortality
+    domain: outcomes
+    source_table: patient_information
+    source_column: MORTALITY
+    source_values: [0, 1]
+    data_type: binary
+    unit: null
+    norm_range: null
+
+###############################################################################
+# Surgery
+###############################################################################
+surgery:
+  -
+    name: surgeries_per_patient
+    full_name: Surgeries per Patient
+    domain: demographics
+    source_table: patient_information
+    source_column: SURGERIES_PER_PATIENT_CATEGORY
+    source_values: ['1', '2', '3', '>=4']
+    data_type: categorical
+    unit: null
+    norm_range: null
+  -
+    name: surgery_duration
+    full_name: Surgery Duration
+    domain: surgery
+    source_table: patient_information
+    source_column: SURGERY_DURATION
+    source_values: null
+    data_type: continuous
+    unit: min
+    norm_range: null
+  -
+    name: anesthesia_duration
+    full_name: Anesthesia Duration
+    domain: surgery
+    source_table: patient_information
+    source_column: ANESTHESIA_DURATION
+    source_values: null
+    data_type: continuous
+    unit: min
+    norm_range: null
+
+
+###############################################################################
+# Hemodynamics
+###############################################################################

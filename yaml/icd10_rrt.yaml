@@ -1,0 +1,78 @@
+# ICD-10 codes potentially related to renal replacement therapy (RRT)
+#
+# Candidate list for clinical review.
+# Inclusion in this file does NOT imply that the code will automatically
+# satisfy the KDIGO Stage 3 RRT criterion.
+#
+# To be reviewed/verified by Michelle.
+
+icd10_pcs:
+
+  # RRT / dialysis procedures
+  - code: "5A1D70Z"
+    name: "Performance of Urinary Filtration, <6 hrs/day"
+    category: "IHD"
+
+  - code: "5A1D80Z"
+    name: "Performance of Urinary Filtration, 6-18 hrs/day"
+    category: "SLED/PIRRT"
+
+  - code: "5A1D90Z"
+    name: "Performance of Urinary Filtration, >18 hrs/day"
+    category: "CRRT"
+
+  - code: "3E1M39Z"
+    name: "Irrigation of Peritoneal Cavity using Dialysate, Percutaneous Approach"
+    category: "Peritoneal dialysis"
+
+
+icd10_cm:
+
+  # ESRD / dialysis status
+  - code: "N18.6"
+    name: "End stage renal disease"
+    category: "ESRD"
+
+  - code: "Z99.2"
+    name: "Dependence on renal dialysis"
+    category: "Dialysis dependence"
+
+  # Encounter / dialysis catheter care
+  - code: "Z49.01"
+    name: "Encounter for fitting and adjustment of extracorporeal dialysis catheter"
+    category: "Dialysis catheter"
+
+  - code: "Z49.02"
+    name: "Encounter for fitting and adjustment of peritoneal dialysis catheter"
+    category: "Peritoneal dialysis catheter"
+
+  - code: "Z49.31"
+    name: "Encounter for adequacy testing for hemodialysis"
+    category: "Hemodialysis"
+
+  - code: "Z49.32"
+    name: "Encounter for adequacy testing for peritoneal dialysis"
+    category: "Peritoneal dialysis"
+
+  # Dialysis-related complication
+  - code: "I95.3"
+    name: "Hypotension of hemodialysis"
+    category: "Hemodialysis"
+
+  # Kidney transplantation
+  - code: "Z94.0"
+    name: "Kidney transplant status"
+    category: "Kidney transplant"
+
+keywords:
+  - "dialysis"
+  - "hemodialysis"
+  - "haemodialysis"
+  - "renal replacement"
+  - "CRRT"
+  - "sustained low efficiency"
+  - "IHD"
+  - "urinary filtration"
+  - "hemofiltration"
+  - "haemofiltration"
+  - "peritoneal dialys"

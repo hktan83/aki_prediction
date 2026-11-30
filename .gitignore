@@ -1,0 +1,19 @@
+# Python environment and cache
+venv/
+__pycache__/
+cache/
+.ipynb_checkpoints/
+*.pyc
+
+# System and credentials
+.DS_Store
+.env
+
+# Research data formats
+*.pkl
+*.h5
+*.hdf5
+
+# Exclude until reviewed
+HPHC-Sebastiano/
+Model/

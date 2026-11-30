@@ -1,0 +1,205 @@
+# =============================================================================
+# medications.yaml
+#
+# Medication category definitions for the AKI Prediction Project.
+#
+# Medication categories are derived from medication_nm and display_name in
+# patient_medications.
+#
+# Categories are adapted from:
+#   1. EPIS-AKI medication variables
+#      https://doi.org/10.1007/s00134-023-07169-7
+#   2. Medication variables used in the Karolinska Institute AKI prediction
+#      project (Sebastiano Natali)
+#
+# Categories and keyword mappings are provisional and subject to clinical
+# review.
+# =============================================================================
+# Medication classification
+#
+# Medication categories are NOT mutually exclusive. Combination medications
+# may therefore contribute to more than one category.
+#
+# Example:
+#   LISINOPRIL-HYDROCHLOROTHIAZIDE
+#     -> ACE inhibitor
+#     -> Diuretic
+#
+# ACE inhibitors and ARBs are retained as separate categories, although
+# EPIX-AKI reports them together as "ACEi or ARB".
+#
+# Sacubitril-valsartan is currently included under ARB.
+# =============================================================================
+# Special NSAID / vasopressor handling
+#
+# Aspirin is classified separately from other NSAIDs.
+#
+# Topical NSAID preparations (e.g. diclofenac gel) are excluded because the
+# current feature is intended to represent systemic NSAID exposure.
+#
+# Vasopressor keywords include norepinephrine, epinephrine, phenylephrine,
+# and vasopressin. Non-systemic preparations such as local anaesthetic
+# combinations, topical, nasal, ophthalmic, nebulised, and irrigation
+# preparations are excluded.
+#
+# These exclusion rules are provisional and subject to clinical review.
+# =============================================================================
+# Feature extraction
+#
+# For cohort_characteristics, medication prevalence is calculated at the
+# patient level using distinct MRN.
+#
+# Surgery-level medication exposure for model training will be determined
+# separately using medication timing relative to each surgical episode.
+# =============================================================================
+
+medication_categories:
+
+  -
+    name: ace_inhibitor
+    full_name: 'ACE inhibitor'
+    keywords:
+      - 'LISINOPRIL'
+      - 'ENALAPRIL'
+      - 'BENAZEPRIL'
+      - 'CAPTOPRIL'
+      - 'RAMIPRIL'
+      - 'QUINAPRIL'
+      - 'FOSINOPRIL'
+      - 'TRANDOLAPRIL'
+      - 'PERINDOPRIL'
+      - 'MOEXIPRIL'
+
+  -
+    name: arb
+    full_name: 'ARB'
+    keywords:
+      - 'LOSARTAN'
+      - 'VALSARTAN'
+      - 'IRBESARTAN'
+      - 'CANDESARTAN'
+      - 'OLMESARTAN'
+      - 'TELMISARTAN'
+      - 'AZILSARTAN'
+      - 'EPROSARTAN'
+
+  -
+    name: beta_blocker
+    full_name: 'Beta blocker'
+    keywords:
+      - 'METOPROLOL'
+      - 'ATENOLOL'
+      - 'PROPRANOLOL'
+      - 'CARVEDILOL'
+      - 'LABETALOL'
+      - 'BISOPROLOL'
+      - 'NEBIVOLOL'
+      - 'NADOLOL'
+      - 'ESMOLOL'
+      - 'SOTALOL'
+
+  -
+    name: calcium_channel_blocker
+    full_name: 'Calcium channel blocker'
+    keywords:
+      - 'AMLODIPINE'
+      - 'NIFEDIPINE'
+      - 'NICARDIPINE'
+      - 'CLEVIDIPINE'
+      - 'FELODIPINE'
+      - 'ISRADIPINE'
+      - 'VERAPAMIL'
+      - 'DILTIAZEM'
+
+  -
+    name: diuretic
+    full_name: 'Diuretic'
+    keywords:
+      - 'FUROSEMIDE'
+      - 'LASIX'
+      - 'BUMETANIDE'
+      - 'TORSEMIDE'
+      - 'HYDROCHLOROTHIAZIDE'
+      - 'CHLORTHALIDONE'
+      - 'METOLAZONE'
+      - 'CHLOROTHIAZIDE'
+      - 'AMILORIDE'
+      - 'TRIAMTERENE'
+
+  -
+    name: aldosterone_antagonist
+    full_name: 'Aldosterone antagonist'
+    keywords:
+      - 'SPIRONOLACTONE'
+      - 'EPLERENONE'
+
+  -
+    name: alpha_blocker
+    full_name: 'Alpha blocker'
+    keywords:
+      - 'DOXAZOSIN'
+      - 'PRAZOSIN'
+      - 'TERAZOSIN'
+      - 'TAMSULOSIN'
+      - 'ALFUZOSIN'
+      - 'SILODOSIN'
+
+  -
+    name: aspirin
+    full_name: 'Aspirin'
+    keywords:
+      - 'ASPIRIN'
+      - 'ACETYLSALICYLIC'
+
+  -
+    name: statin
+    full_name: 'Statin'
+    keywords:
+      - 'ATORVASTATIN'
+      - 'ROSUVASTATIN'
+      - 'SIMVASTATIN'
+      - 'PRAVASTATIN'
+      - 'LOVASTATIN'
+      - 'FLUVASTATIN'
+      - 'PITAVASTATIN'
+
+  -
+    name: nsaid
+    full_name: 'NSAID except aspirin'
+    keywords:
+      - 'IBUPROFEN'
+      - 'NAPROXEN'
+      - 'KETOROLAC'
+      - 'DICLOFENAC'
+      - 'CELECOXIB'
+      - 'MELOXICAM'
+      - 'INDOMETHACIN'
+      - 'ETODOLAC'
+      - 'PIROXICAM'
+      - 'NABUMETONE'
+      - 'KETOPROFEN'
+    exclude_keywords:
+      - 'GEL'
+      - 'TOPICAL'
+
+  -
+    name: vasopressor
+    full_name: 'Vasopressor'
+    keywords:
+      - 'NOREPINEPHRINE'
+      - 'NORADRENALINE'
+      - 'EPINEPHRINE'
+      - 'ADRENALINE'
+      - 'PHENYLEPHRINE'
+      - 'VASOPRESSIN'
+    exclude_keywords:
+      - 'LIDOCAINE'
+      - 'BUPIVACAINE'
+      - 'RACEPINEPHRINE'
+      - 'TUMESCENT'
+      - 'TOPICAL'
+      - 'NASAL'
+      - 'OPHTHALM'
+      - 'IRRIGATION'
+      - 'CYCLOPENTOLATE'
+      - 'BSS'

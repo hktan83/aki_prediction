@@ -1,0 +1,330 @@
+# =============================================================================
+# surgery.yaml
+#
+# Surgical category definitions for the AKI Prediction Project.
+#
+# Surgical categories are derived from primary_procedure_nm in
+# patient_information.
+#
+# Categories are adapted from:
+#   1. EPIs-AKI surgical categories
+#      https://doi.org/10.1007/s00134-023-07169-7
+#   2. Surgical categories used in the Karolinska Institute AKI prediction
+#      project (Sebastiano Natali)
+#
+# Each primary procedure should be assigned to one mutually exclusive
+# surgical category.
+#
+# Categories and keyword mappings are provisional and subject to clinical
+# review.
+# =============================================================================
+# Special renal / transplant procedure handling
+#
+# The following keywords may identify kidney transplantation or related
+# transplant procedures in primary_procedure_nm:
+#
+#   - 'KIDNEY TRANSPLANT'
+#   - 'RENAL TRANSPLANT'
+#   - 'TRANSPLANT RECIPIENT, KIDNEY'
+#   - 'TRANSPLANT DONOR, KIDNEY'
+#   - 'DECEASED DONOR'
+#   - 'LIVING DONOR'
+#
+# IMPORTANT:
+# Kidney transplantation is not automatically classified as Urology and
+# should not automatically be considered evidence of acute renal replacement
+# therapy (RRT) or KDIGO Stage 3.
+#
+# Kidney transplant procedures will be reviewed separately after completion
+# of:
+#   1. Surgical categorical feature extraction
+#   2. Medication extraction
+#   3. RRT / KDIGO Stage 3 extraction and definition
+#
+# Therefore, generic keywords such as 'KIDNEY' and 'RENAL' are intentionally
+# excluded from the Urology surgical-category mapping.
+# =============================================================================
+
+surgical_categories:
+
+  -
+    name: cardiac
+    full_name: 'Cardiac'
+    keywords:
+      - 'CABG'
+      - 'CORONARY ARTERY BYPASS'
+      - 'CARDIAC'
+      - 'HEART'
+      - 'AORTIC VALVE'
+      - 'MITRAL VALVE'
+      - 'TRICUSPID VALVE'
+      - 'VALVE REPLACEMENT'
+      - 'VALVE REPAIR'
+      - 'TAVR'
+      - 'VENTRICULAR ASSIST'
+      - 'VAD'
+      - 'MAZE'
+      - 'PACEMAKER'
+      - 'ICD'
+      - 'ELECTROPHYSIOLOGY'
+      - 'CARDIOVERSION'
+      - 'ARRHYTHMOGENIC'
+      - 'ATRIAL FIBRILLATION'
+      - 'ATRIAL FLUTTER'
+
+  -
+    name: general_abdominal
+    full_name: 'General / Abdominal'
+    keywords:
+      - 'LAPAROTOMY'
+      - 'LAPAROSCOPY'
+      - 'LAPAROSCOPIC'
+      - 'CHOLECYSTECTOMY'
+      - 'APPENDECTOMY'
+      - 'COLECTOMY'
+      - 'BOWEL'
+      - 'INTESTINE'
+      - 'COLON'
+      - 'RECTAL'
+      - 'RECTUM'
+      - 'RECTOPEXY'
+      - 'ABDOMEN'
+      - 'ABDOMINAL'
+      - 'HERNIA'
+      - 'HERNIORRHAPHY'
+      - 'GASTRECTOMY'
+      - 'STOMACH'
+      - 'GASTRIC'
+      - 'ESOPHAG'
+      - 'PANCREAS'
+      - 'PANCREATECTOMY'
+      - 'LIVER'
+      - 'HEPATIC'
+      - 'SPLENECTOMY'
+      - 'BARIATRIC'
+      - 'ILEOSTOMY'
+      - 'COLOSTOMY'
+      - 'EGD'
+      - 'GASTROSTOMY'
+      - 'ERCP'
+      - 'ENDOSCOPIC RETROGRADE CHOLANGIOPANCREATOGRAPHY'
+      - 'ENDOSCOPIC ULTRASOUND'
+      - 'PARACENTESIS'
+
+  -
+    name: gynecology_obstetric
+    full_name: 'Gynecology / Obstetric'
+    keywords:
+      - 'GYNECOLOGIC'
+      - 'GYNECOLOGY'
+      - 'HYSTERECTOMY'
+      - 'HYSTEROSCOPY'
+      - 'UTERUS'
+      - 'UTERINE'
+      - 'DILATION AND CURETTAGE'
+      - 'DILATION AND EVACUATION'
+      - 'OOPHORECTOMY'
+      - 'SALPINGECTOMY'
+      - 'OVARY'
+      - 'OVARIAN'
+      - 'VAGINA'
+      - 'VAGINAL'
+      - 'CESAREAN'
+      - 'C-SECTION'
+      - 'PLACENTA'
+      - 'OBSTETRIC'
+      - 'SACROCOLPOPEXY'
+      - 'COLPOCLEISIS'
+      - 'CERVIX'
+      - 'LEEP'
+      - 'FALLOPIAN TUBE'
+
+  -
+    name: neurosurgery
+    full_name: 'Neurosurgery'
+    keywords:
+      - 'CRANIOTOMY'
+      - 'CRANIECTOMY'
+      - 'CRANIOPLASTY'
+      - 'BRAIN'
+      - 'INTRACRANIAL'
+      - 'VENTRICULOSTOMY'
+      - 'VENTRICULOPERITONEAL'
+      - 'VENTRICULOPERITONEAL SHUNT'
+      - 'VP SHUNT'
+      - 'SKULL'
+      - 'TRANSSPHENOIDAL'
+      - 'PITUITARY'
+      - 'LUMBAR PUNCTURE'
+      - 'VAGUS NERVE STIMULATOR'
+
+  -
+    name: orthopedic
+    full_name: 'Orthopedic'
+    keywords:
+      - 'ARTHROPLASTY'
+      - 'ORIF'
+      - 'FRACTURE'
+      - 'HIP'
+      - 'KNEE'
+      - 'FEMUR'
+      - 'TIBIA'
+      - 'FIBULA'
+      - 'ANKLE'
+      - 'HUMERUS'
+      - 'RADIUS'
+      - 'ULNA'
+      - 'SHOULDER'
+      - 'ELBOW'
+      - 'JOINT'
+      - 'BONE'
+      - 'TENDON'
+      - 'LIGAMENT'
+      - 'MENISCUS'
+      - 'ARTHROSCOPY'
+      - 'FUSION'
+      - 'SPINE'
+      - 'SPINAL'
+      - 'LAMINECTOMY'
+      - 'DECOMPRESSION, SPINE'
+      - 'AMPUTATION'
+      - 'ORTHOPEDIC HARDWARE'
+      - 'CARPAL TUNNEL'
+
+  -
+    name: urology
+    full_name: 'Urology'
+    keywords:
+      - 'CYSTOSCOPY'
+      - 'URETEROSCOPY'
+      - 'URETER'
+      - 'URETERAL'
+      - 'LITHOTRIPSY'
+      - 'NEPHROLITHOTOMY'
+      - 'NEPHRECTOMY'
+      - 'NEPHROSTOMY'
+      - 'PROSTATECTOMY'
+      - 'PROSTATE'
+      - 'TURP'
+      - 'TURBT'
+      - 'BLADDER'
+      - 'PYELOGRAM'
+      - 'URINARY'
+      - 'URETHRA'
+      - 'URETHRAL'
+      - 'PENILE'
+      - 'PENIS'
+      - 'TESTICULAR'
+      - 'TESTICLE'
+      - 'ORCHIECTOMY'
+      - 'VARICOCELE'
+      - 'CYSTOLITHOLAPAXY'
+
+  -
+    name: vascular_interventional
+    full_name: 'Vascular / Interventional'
+    keywords:
+      - 'ANGIOGRAM'
+      - 'ANGIOPLASTY'
+      - 'VASCULAR'
+      - 'ARTERY'
+      - 'ARTERIAL'
+      - 'VEIN'
+      - 'VENOUS'
+      - 'ENDARTERECTOMY'
+      - 'THROMBECTOMY'
+      - 'EMBOLECTOMY'
+      - 'AORTIC ANEURYSM'
+      - 'EVAR'
+      - 'AV FISTULA'
+      - 'FISTULOGRAM'
+      - 'DIALYSIS ACCESS'
+      - 'EMBOLIZATION'
+      - 'IR EMBO'
+      - 'IVC FILTER'
+      - 'INFERIOR VENA CAVA'
+      - 'IR RENAL BIOPSY'
+
+  -
+    name: thoracic
+    full_name: 'Thoracic'
+    keywords:
+      - 'THORACOTOMY'
+      - 'THORACOSCOPY'
+      - 'VATS'
+      - 'LUNG'
+      - 'LOBECTOMY'
+      - 'PNEUMONECTOMY'
+      - 'PLEURAL'
+      - 'PLEURA'
+      - 'MEDIASTINAL'
+      - 'MEDIASTINUM'
+      - 'BRONCHOSCOPY'
+      - 'EBUS'
+      - 'TRACHEA'
+      - 'TRACHEOSTOMY'
+      - 'THORACENTESIS'
+      - 'FIXATION, RIB'
+      - 'EXPLORATION, CHEST'
+      - 'CHEST TUBE'
+
+  -
+    name: trauma
+    full_name: 'Trauma'
+    keywords:
+      - 'TRAUMA'
+      - 'TRAUMATIC'
+      - 'DAMAGE CONTROL'
+
+  -
+    name: minor_peripheral
+    full_name: 'Minor / Peripheral (Plastics / ENT / Ophthalmology / Dermatology)'
+    keywords:
+      # Plastic / Reconstructive
+      - 'SKIN GRAFT'
+      - 'ALLOGRAFT SKIN'
+      - 'FLAP'
+      - 'BREAST RECONSTRUCTION'
+      - 'RECONSTRUCTION, BREAST'
+      - 'FAT GRAFT'
+      - 'WOUND'
+      - 'DEBRIDEMENT'
+      - 'BURN'
+      - 'ABDOMINOPLASTY'
+      - 'MASTECTOMY'
+      - 'BREAST IMPLANT'
+      - 'IMPLANT, BREAST'
+
+      # ENT / Head and Neck
+      - 'LARYNGOSCOPY'
+      - 'TONSILLECTOMY'
+      - 'ADENOIDECTOMY'
+      - 'SINUS'
+      - 'NASAL'
+      - 'NOSE'
+      - 'SEPTOPLASTY'
+      - 'EAR'
+      - 'MASTOID'
+      - 'THYROIDECTOMY'
+      - 'PARATHYROIDECTOMY'
+      - 'PAROTID'
+      - 'DISSECTION, NECK'
+      - 'GLOSSECTOMY'
+
+      # Ophthalmology
+      - 'EYE'
+      - 'GLOBE'
+      - 'RETINA'
+      - 'RETINAL'
+      - 'CATARACT'
+      - 'VITRECTOMY'
+      - 'CORNEA'
+
+      # Dermatology / peripheral
+      - 'SKIN'
+      - 'LESION'
+
+  -
+    name: other
+    full_name: 'Other / Uncategorized'
+    keywords: []
