@@ -31,7 +31,7 @@ RUN_SURGERY = False
 RUN_MEDICATIONS = False
 
 
-
+# testing
 ABSOLUTE_SCR_MODE = 'in_op_fixed_48h'
 
 if ABSOLUTE_SCR_MODE == 'postop_rolling_48h':
