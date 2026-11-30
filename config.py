@@ -1,0 +1,95 @@
+import os,sys
+sys.path.append(os.path.dirname(os.path.dirname(__file__)))
+
+# General parameters
+
+OP_THRESHOLD = 0.90 # Threshold for selecting patients with at least 90% of clean data
+OUTPUT_FOLDERNAME = os.path.join(os.path.expanduser('~'), "DataSet")
+
+# Pipeline Control Variables
+TARGET_COL = 'postop_aki'
+DATASET = 'HPHC'             # Options: ['KARO', 'MOVER', 'HPHC']
+IMPUTATION_METHOD = 'KNN'    # Options: 'KNN', 'MICE', 'STATISTICAL', 'NONE'
+OPTIMIZATION_METRIC = 'F1'   # Metric used for threshold tuning and hyperparameter optimization
+                             # ['PR_AUC', 'AUC_ROC', 'F1', 'Balanced_Acc', 'Precision', 'Recall', 'Accuracy']
+TEST_SET_SIZE = 0.20
+N_KFOLD = 5
+
+# BASE DIRS
+BASE_DIR = '/mnt/ssd/'
+DATA_FOLDER_KAROLINSKA = os.path.join(BASE_DIR, 'Karolinska')
+DATA_FOLDER_MOVER = os.path.join(BASE_DIR, 'Mover')
+PROJECT_DIR = os.path.join(BASE_DIR, 'caleb', 'aki', 'Model', 'PredictComplications')
+CACHE_PATH = os.path.join(BASE_DIR, 'caleb', 'aki', 'cache') # for loading creatinine lab data MOVER 
+
+MEASUREMENTS_DIR_M = os.path.join(DATA_FOLDER_MOVER, "flowsheets_cleaned")
+MEASUREMENTS_MEMBERS_M = [os.path.join(MEASUREMENTS_DIR_M, f'flowsheet_part{i}.csv.gz') for i in range(1, 20)]
+# File in waveform dirs: "c2/c25bbbf056a6bfe0CB-2019-09-30-02-00-00-000Z.xml.gz",
+#   which represents "{subdir}/{PAT_ID}{2 characters for something else}-{date}..."
+WAVEFORM_DIRS_M = [
+    os.path.join(DATA_FOLDER_MOVER, "epic_wave_1_v2", "UCI_deidentified_part1_EPIC_07_22", "Waveforms"),
+    os.path.join(DATA_FOLDER_MOVER, "epic_wave_2_v2", "UCI_deidentified_part2_EPIC_08_10", "Waveforms"),
+    os.path.join(DATA_FOLDER_MOVER, "epic_wave_3_v2", "UCI_deidentified_part4_EPIC_11_28", "Waveforms")
+    ]
+
+BASE_DIR_HPHC = '/mnt/newdisk'
+DATA_FOLDER_HPHC = os.path.join(BASE_DIR_HPHC, 'HPHC')
+METADATA_DIR_HPHC = os.path.join(DATA_FOLDER_HPHC, "260627_meta")
+WAVE_DIR_HPHC = os.path.join(DATA_FOLDER_HPHC, '260627')
+
+# Karolinska files
+CSVFILENAME_K_MAIN = os.path.join(DATA_FOLDER_KAROLINSKA, "Hyppo3all.csv")
+CSVFILENAME_K_LASTBATCH = os.path.join(DATA_FOLDER_KAROLINSKA,"Hyppo3last_characteristics.csv")
+CSVFILENAME_K_CHAR = os.path.join(DATA_FOLDER_KAROLINSKA, "Hyppo3all_characteristics.csv")
+CSVFILENAME_K_HYPODATA = os.path.join(DATA_FOLDER_KAROLINSKA, "Karolinska_hypodata457.csv")
+CSVFILENAME_K_CREA = os.path.join(DATA_FOLDER_KAROLINSKA, "krea_all.csv")
+KAROLINSKA_PATIENTS  = os.path.join(DATA_FOLDER_KAROLINSKA, "pp_clean457")
+
+# HPHC files
+CSV_HPHC_MAIN = os.path.join(METADATA_DIR_HPHC, "dataset_summary.csv")
+CSV_HPHC_PEROP = os.path.join(METADATA_DIR_HPHC, "Perop_Data_260601_ps.csv")
+CSV_HPHC_POSTOP = os.path.join(METADATA_DIR_HPHC, "Postop_Data_260601_ps.csv")
+CSV_HPHC_MORT = os.path.join(METADATA_DIR_HPHC, "Mortalitet_Data_260601_ps.csv")
+CSV_HPHC_CREA = os.path.join(METADATA_DIR_HPHC, "TC_Kreatinin_260601_ps.csv")
+CSV_HPHC_TROPO = os.path.join(METADATA_DIR_HPHC, "TC_Troponin_260601_ps.csv")
+CSV_HPHC_CHAR = os.path.join(METADATA_DIR_HPHC, "Op_Charlson_Score_260601_ps.csv")
+
+# MOVER dirs/files
+TABULAR_DATA_DIR_M = os.path.join(DATA_FOLDER_MOVER, "EPIC_EMR", "EMR")
+CSV_M_ID_MAPPING = os.path.join(DATA_FOLDER_MOVER, 'EPIC_MRN_PAT_ID.csv')
+CSV_M_INFORMATION = os.path.join(TABULAR_DATA_DIR_M, "patient_information.csv")
+CSV_M_MEDICATIONS = os.path.join(TABULAR_DATA_DIR_M, "patient_medications.csv")
+CSV_M_LDA = os.path.join(TABULAR_DATA_DIR_M, "patient_lda.csv")
+CSV_M_LABS = os.path.join(TABULAR_DATA_DIR_M, "patient_labs.csv")
+CSV_M_HISTORY = os.path.join(TABULAR_DATA_DIR_M, "patient_history.csv")
+CSV_M_CODING = os.path.join(TABULAR_DATA_DIR_M, "patient_coding.csv")
+CSV_M_VISIT = os.path.join(TABULAR_DATA_DIR_M, "patient_visit.csv")
+CSV_M_PROCEDURE_EVENTS = os.path.join(TABULAR_DATA_DIR_M, "patient_procedure_events.csv")
+CSV_M_POP_COMPLICATIONS = os.path.join(TABULAR_DATA_DIR_M, "patient_post_op_complications.csv")
+
+YAML_M_UNIT_CONVERSIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','unit_conversions.yaml')
+YAML_M_FEATURES = os.path.join(BASE_DIR,'caleb','aki','yaml','features.yaml')
+YAML_M_COMORBIDITIES = os.path.join(BASE_DIR,'caleb','aki','yaml','comorbidities.yaml')
+YAML_M_SURGERY = os.path.join(BASE_DIR,'caleb','aki','yaml','surgery.yaml')
+YAML_M_MEDICATIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','medications.yaml')
+
+#PARQUET_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.parquet") # MOVER study population cohort
+# MOVER study population cohort: original classification
+PARQUET_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_postop_rolling_48h.parquet")
+# MOVER study population cohort: alternative classification
+PARQUET_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.parquet")
+
+# PO-AKI sensitivity analysis
+CSV_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_postop_rolling_48h.csv")
+CSV_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.csv")
+
+# Built Files/directories for project
+OUTPUTS_DIR = os.path.join(PROJECT_DIR, "outputs")
+MODELS_DIR = os.path.join(PROJECT_DIR, "saved_models")
+OUT_DATASETS_DIR = os.path.join(PROJECT_DIR, "datasets")
+
+CSV_HPHC_WAVE_FEATURES = os.path.join(OUT_DATASETS_DIR, "HPHC_wave_features.csv")
+CSV_MOVER_WAVE_FEATURES = os.path.join(OUT_DATASETS_DIR, "MOVER_wave_features.csv") # TO BE CREATED
+CSV_KARO_CATEGORIZED_PROCEDURES = os.path.join(OUT_DATASETS_DIR, "HPHC_CategorizedProcedures.csv")
+CSV_M_CATEGORIZED_PROCEDURES = os.path.join(OUT_DATASETS_DIR, "MOVER_CategorizedProcedures.csv")
+CSV_M_MAPPED_COMORBIDITIES = os.path.join(OUT_DATASETS_DIR, "MOVER_MappedComorbidities.csv")
