@@ -10,9 +10,13 @@ from pathlib import Path
 from tqdm.auto import tqdm
 import numpy as np
 import pandas as pd
+import yaml
 from config import (
+    YAML_FEATURES,
     PARQUET_M_COHORT_POSTOP_ROLLING_48H,
     PARQUET_M_COHORT_IN_OP_FIXED_48H,
+    PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H,
+    PARQUET_HPHC_COHORT_IN_OP_FIXED_48H,
 )
 
 
@@ -50,6 +54,17 @@ def _prepare_creatinine_labs(df_labs):
     Accept original CSV headings (spaces) or already normalized headings.
     Matches SQL's 0–50 mg/dL range while treating mg/dL and MG/DL alike.
     """
+    with open(YAML_FEATURES, "r") as f:
+        features = yaml.safe_load(f)
+
+    crea_feat = next(
+        feat for feat in features['laboratory']
+        if feat['name'] == 'creatinine'
+    )
+
+    crea_unit = crea_feat['unit']
+    crea_min, crea_max = crea_feat['norm_range']
+
     required = {'MRN', 'LAB_NAME', 'OBSERVATION_VALUE',
                 'MEASUREMENT_UNITS', 'COLLECTION_DATETIME'}
     normalized = {col: str(col).strip().upper().replace(' ', '_')
@@ -65,11 +80,16 @@ def _prepare_creatinine_labs(df_labs):
                                    if norm in required]].copy()
     crea.rename(columns=normalized, inplace=True)
 
+#    units_ok = (crea['MEASUREMENT_UNITS'].astype('string')
+#                .str.strip().str.lower().eq('mg/dl').fillna(False))
+
     units_ok = (crea['MEASUREMENT_UNITS'].astype('string')
-                .str.strip().str.lower().eq('mg/dl').fillna(False))
+                .str.strip().str.lower().eq(crea_unit.lower()).fillna(False))
+    
     values = pd.to_numeric(crea['OBSERVATION_VALUE'], errors='coerce')
     dates = _parse_datetime(crea['COLLECTION_DATETIME'])
-    valid_value = values.between(0, 50).fillna(False)
+#    valid_value = values.between(0, 50).fillna(False)
+    valid_value = values.between(crea_min, crea_max).fillna(False)
     valid_date = dates.notna()
     valid_patient = crea['MRN'].notna()
     keep = units_ok & valid_value & valid_date & valid_patient
@@ -78,9 +98,11 @@ def _prepare_creatinine_labs(df_labs):
         'total_lab_records': len(df_labs),
         'creatinine_records': len(crea),
         'creatinine_patients': crea['MRN'].nunique(),
-        'non_mg_dl_unit': int((~units_ok).sum()),
+#        'non_mg_dl_unit': int((~units_ok).sum()),
+        'non_standard_unit': int((~units_ok).sum()),
         'missing_or_invalid_value': int(values.isna().sum()),
-        'outside_0_50_mg_dl': int((values.notna() & ~valid_value).sum()),
+#        'outside_0_50_mg_dl': int((values.notna() & ~valid_value).sum()),
+        'outside_norm_range': int((values.notna() & ~valid_value).sum()),
         'missing_or_invalid_timestamp': int((~valid_date).sum()),
         'missing_mrn': int((~valid_patient).sum()),
         'valid_creatinine_records': int(keep.sum()),
@@ -390,7 +412,8 @@ def _load_aki_cache(cache_file):
 
 def compute_aki_flags(df_formatted, df_labs,
                       absolute_scr_mode='postop_rolling_48h',
-                      force_recompute=False, show_progress=True):
+                      force_recompute=False, show_progress=True,
+                      dataset='MOVER'):
     """Return (classified cohort, aki_details).
 
     postop_rolling_48h: original rolling criterion during days 0–7 from OR exit.
@@ -401,12 +424,33 @@ def compute_aki_flags(df_formatted, df_labs,
     force_recompute=True for all intermediate tables or when inputs change.
     Supply the original, unclassified cohort for each mode.
     """
+    '''
     if absolute_scr_mode == 'postop_rolling_48h':
         cache_file = Path(PARQUET_M_COHORT_POSTOP_ROLLING_48H)
     elif absolute_scr_mode == 'in_op_fixed_48h':
         cache_file = Path(PARQUET_M_COHORT_IN_OP_FIXED_48H)
     else:
         raise ValueError(f'Invalid absolute_scr_mode: {absolute_scr_mode}')
+    '''
+    if dataset == 'MOVER':
+        if absolute_scr_mode == 'postop_rolling_48h':
+            cache_file = Path(PARQUET_M_COHORT_POSTOP_ROLLING_48H)
+        elif absolute_scr_mode == 'in_op_fixed_48h':
+            cache_file = Path(PARQUET_M_COHORT_IN_OP_FIXED_48H)
+        else:
+            raise ValueError(f'Invalid absolute_scr_mode: {absolute_scr_mode}')
+
+    elif dataset == 'HPHC':
+        if absolute_scr_mode == 'postop_rolling_48h':
+            cache_file = Path(PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H)
+        elif absolute_scr_mode == 'in_op_fixed_48h':
+            cache_file = Path(PARQUET_HPHC_COHORT_IN_OP_FIXED_48H)
+        else:
+            raise ValueError(f'Invalid absolute_scr_mode: {absolute_scr_mode}')
+
+    else:
+        raise ValueError(f'Invalid dataset: {dataset}')
+
 
     # Load cached cohort and intermediate AKI details
     if not force_recompute:

@@ -12,6 +12,19 @@
 'mg/dL':
     'g/dL': 0.001
 
+'mmol/L':
+    'mEq/L': 1
+
+'MMOL/L':
+    'mEq/L': 1
+
+# Creatinine conversion from micromol/L to mg/dL
+'mikromol/L':
+    'mg/dL': 0.011312217194570136
+
+'µmol/L':
+    'mg/dL': 0.011312217194570136
+
 FT:
     ft: 1
     M: 0.3048 
@@ -22,11 +35,6 @@ OZ:
 KG:
     OZ: 35.27396195
 
-'mmol/L':
-    'mEq/L': 1
-
-'MMOL/L':
-    'mEq/L': 1
 
 'MEQ/L':
     'mEq/L': 1

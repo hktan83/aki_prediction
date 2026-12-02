@@ -360,12 +360,6 @@ if RUN_AKI_CLASSIFICATION:
     ## Creatinine and AKI outcomes
     ################################
 
- #   df_formatted, aki_details = compute_aki_flags(
- #       df_formatted,
- #       df_labs,
- #       return_details=True
- #   )
-
     df_formatted, aki_details = compute_aki_flags(
         df_formatted,
         df_labs,

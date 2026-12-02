@@ -25,22 +25,22 @@ from mover_medications import *
 
 # Execution control
 RUN_COHORT_PREP = True
-RUN_AKI_CLASSIFICATION = False
+RUN_AKI_CLASSIFICATION = True
 RUN_COMORBIDITY = False
 RUN_SURGERY = False
 RUN_MEDICATIONS = False
 
 
 # Proposed to change AKi stage 1 criteria increase of creatinine >= 0.3 within 48 hours from post-op to 
-ABSOLUTE_SCR_MODE = 'in_op_fixed_48h'
+ABSOLUTE_SCR_MODE = 'postop_rolling_48h'
 
 if ABSOLUTE_SCR_MODE == 'postop_rolling_48h':
-    cohort_parquet = PARQUET_M_COHORT_POSTOP_ROLLING_48H
-    cohort_csv = CSV_M_COHORT_POSTOP_ROLLING_48H
+    cohort_parquet = PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H
+    cohort_csv = CSV_HPHC_COHORT_POSTOP_ROLLING_48H
 
 elif ABSOLUTE_SCR_MODE == 'in_op_fixed_48h':
-    cohort_parquet = PARQUET_M_COHORT_IN_OP_FIXED_48H
-    cohort_csv = CSV_M_COHORT_IN_OP_FIXED_48H
+    cohort_parquet = PARQUET_HPHC_COHORT_IN_OP_FIXED_48H
+    cohort_csv = CSV_HPHC_COHORT_IN_OP_FIXED_48H
 
 else:
     raise ValueError(f'Invalid mode: {ABSOLUTE_SCR_MODE}')
@@ -69,7 +69,7 @@ def load_unit_conversions(yaml_path):
     Keyword arguments:
     unit_conversions -- 
     """
-    with open(YAML_M_UNIT_CONVERSIONS, "r") as f:
+    with open(YAML_UNIT_CONVERSIONS, "r") as f:
         unit_conversions = yaml.safe_load(f)
 
     return unit_conversions
@@ -219,7 +219,7 @@ if RUN_COHORT_PREP:
     # Reformat weight and height to metric units
     df_formatted = df.copy()
 
-  #  unit_conversions = load_unit_conversions(YAML_M_UNIT_CONVERSIONS)
+  #  unit_conversions = load_unit_conversions(YAML_UNIT_CONVERSIONS)
     df_formatted["HEIGHT"] = df["HEIGHT"].apply(convert_height_to_m)
     df_formatted["WEIGHT"] = df["WEIGHT"].apply(convert_weight_to_kg)
     df_formatted["BMI"] = compute_BMI(df_formatted["WEIGHT"], df_formatted["HEIGHT"])
@@ -285,65 +285,112 @@ if RUN_COHORT_PREP:
 
     duration_cols = ['SURGERY_DURATION', 'ANESTHESIA_DURATION']
 
-    print(df_formatted.drop_duplicates('LOG_ID')[duration_cols].describe().round(2))
-
-    print("\nMissing values:")
-    print(df_formatted[duration_cols].isna().sum())
-
-    print("\nInvalid durations:")
-    print((df_formatted[duration_cols] <= 0).sum())
 
 if RUN_AKI_CLASSIFICATION:
     ################################
     ## Load laboratory data
     ################################
-    cache_path = os.path.join(CACHE_PATH, 'patient_labs.parquet')
+    cache_path = os.path.join(CACHE_PATH, 'hphc_patient_labs.parquet')
     os.makedirs(CACHE_PATH, exist_ok=True)
 
     if os.path.exists(cache_path):
-        print("Loading patient labs from Parquet...")
+        print("Loading HPHC patient labs from Parquet...")
         df_labs = pd.read_parquet(cache_path)
+
     else:
-        print("Loading patient labs from CSV...")
+        print("Loading HPHC patient labs from CSV...")
 
         chunks = []
 
         for chunk in tqdm(
-            pd.read_csv(CSV_M_LABS, chunksize=100_000),
-            desc="Loading patient labs",
+            pd.read_csv(CSV_HPHC_CREA, sep=',', chunksize=100_000),
+            desc="Loading HPHC patient labs",
             unit="chunk"
         ):
             chunks.append(chunk)
 
         df_labs = pd.concat(chunks, ignore_index=True)
 
-        df_labs.columns = (
-            df_labs.columns
-            .str.strip()
-            .str.upper()
-            .str.replace(' ', '_')
+        # Harmonise HPHC laboratory column names
+        df_labs = df_labs.rename(
+            columns=HPHC_CREA_COLUMN_MAP,
+            errors='raise'
         )
 
         df_labs.to_parquet(cache_path, index=False)
 
     print(f"Total laboratory records: {len(df_labs):,}")
+    print(f"Unique patients: {df_labs['MRN'].nunique():,}")
+    print(f"Unique surgeries: {df_labs['LOG_ID'].nunique():,}")
 
+    ################################
+    ## Creatinine data harmonisation
+    ################################
 
+    with open(YAML_FEATURES, "r") as f:
+        features = yaml.safe_load(f)
+
+    crea_feat = next(
+        feat for feat in features['laboratory']
+        if feat['name'] == 'creatinine'
+    )
+
+    crea_unit = crea_feat['unit']
+    crea_min, crea_max = crea_feat['norm_range']
+
+    # Combine collection date and time
+    df_labs['COLLECTION_DATETIME'] = pd.to_datetime(
+        df_labs['COLLECTION_DATE'] + ' ' + df_labs['COLLECTION_TIME'],
+        format='%Y-%m-%d %H:%M:%S',
+        errors='coerce'
+    )
+
+    # Convert measurement values to numeric
+    df_labs['OBSERVATION_VALUE'] = pd.to_numeric(
+        df_labs['OBSERVATION_VALUE'],
+        errors='coerce'
+    )
+
+    # Load unit conversion factors
+    unit_conversions = load_unit_conversions(YAML_UNIT_CONVERSIONS)
+
+    # Convert creatinine measurements to standard unit
+    for unit in ['mikromol/L', 'µmol/L']:
+        mask = df_labs['MEASUREMENT_UNITS'] == unit
+        factor = unit_conversions[unit][crea_unit]
+
+        df_labs.loc[mask, 'OBSERVATION_VALUE'] *= factor
+        df_labs.loc[mask, 'MEASUREMENT_UNITS'] = crea_unit
+
+    # Standardise laboratory name for AKI classification
+    df_labs['LAB_NAME'] = 'Creatinine'
+
+    print("\nCreatinine feature configuration:")
+    print(f"Standard unit: {crea_unit}")
+    print(f"Acceptable range: {crea_min} - {crea_max}")
+
+    invalid_creatinine = df_labs[
+        (df_labs['MEASUREMENT_UNITS'] == crea_unit) &
+        (
+            (df_labs['OBSERVATION_VALUE'] < crea_min) |
+            (df_labs['OBSERVATION_VALUE'] > crea_max)
+        )
+    ]
+
+    print(f"Records outside norm_range: {len(invalid_creatinine):,}")
+    print(f"Affected patients: {invalid_creatinine['MRN'].nunique():,}")
+
+    
     ################################
     ## Creatinine and AKI outcomes
     ################################
-
- #   df_formatted, aki_details = compute_aki_flags(
- #       df_formatted,
- #       df_labs,
- #       return_details=True
- #   )
-
+    
     df_formatted, aki_details = compute_aki_flags(
         df_formatted,
         df_labs,
         absolute_scr_mode=ABSOLUTE_SCR_MODE, #option 1: postop_rolling_48h, option 2: in_op_fixed_48h
-        force_recompute=True
+        force_recompute=True,
+        dataset='HPHC'
     )
 
     print(aki_details.keys())   
@@ -380,28 +427,15 @@ if RUN_AKI_CLASSIFICATION:
             f"{subset['LOG_ID'].nunique():,} admissions"
         )
 
-
+    
     ################################
     ## Load cached AKI results
     ################################
 
-    for name in ['baselines', 'eligibility', 'surgery_outcomes', 'baseline_dynamic']:
-        aki_details[name].to_parquet(
-            os.path.join(CACHE_PATH, f'{name}.parquet'),
-            index=False
-        )
-
-    baselines = pd.read_parquet(
-        os.path.join(CACHE_PATH, 'baselines.parquet')
-    )
-
-    eligibility = pd.read_parquet(
-        os.path.join(CACHE_PATH, 'eligibility.parquet')
-    )
-
-    outcomes = pd.read_parquet(
-        os.path.join(CACHE_PATH, 'surgery_outcomes.parquet')
-    )
+    baselines = aki_details['baselines']
+    eligibility = aki_details['eligibility']
+    outcomes = aki_details['surgery_outcomes']
+    baseline_dynamic = aki_details['baseline_dynamic']
 
     print(f"Baselines: {len(baselines):,}")
     print(f"Eligibility: {len(eligibility):,}")
@@ -461,13 +495,13 @@ if RUN_AKI_CLASSIFICATION:
 
     df_formatted.to_parquet(cohort_parquet, index=False)
 
-    print("\nMOVER study population cohort exported:")
+    print("\nHPHC study population cohort exported:")
     print(f"File: {cohort_parquet}")
     print(f"Total records: {len(df_formatted):,}")
     print(f"Unique patients: {df_formatted['MRN'].nunique():,}")
     print(f"Unique surgeries: {df_formatted['LOG_ID'].nunique():,}")
     print(f"Total columns: {df_formatted.shape[1]}")
-
+    
 
 if RUN_COMORBIDITY:
 

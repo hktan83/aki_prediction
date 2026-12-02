@@ -54,6 +54,7 @@ CSV_HPHC_CREA = os.path.join(METADATA_DIR_HPHC, "TC_Kreatinin_260601_ps.csv")
 CSV_HPHC_TROPO = os.path.join(METADATA_DIR_HPHC, "TC_Troponin_260601_ps.csv")
 CSV_HPHC_CHAR = os.path.join(METADATA_DIR_HPHC, "Op_Charlson_Score_260601_ps.csv")
 
+
 # MOVER dirs/files
 TABULAR_DATA_DIR_M = os.path.join(DATA_FOLDER_MOVER, "EPIC_EMR", "EMR")
 CSV_M_ID_MAPPING = os.path.join(DATA_FOLDER_MOVER, 'EPIC_MRN_PAT_ID.csv')
@@ -67,11 +68,14 @@ CSV_M_VISIT = os.path.join(TABULAR_DATA_DIR_M, "patient_visit.csv")
 CSV_M_PROCEDURE_EVENTS = os.path.join(TABULAR_DATA_DIR_M, "patient_procedure_events.csv")
 CSV_M_POP_COMPLICATIONS = os.path.join(TABULAR_DATA_DIR_M, "patient_post_op_complications.csv")
 
-YAML_M_UNIT_CONVERSIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','unit_conversions.yaml')
-YAML_M_FEATURES = os.path.join(BASE_DIR,'caleb','aki','yaml','features.yaml')
 YAML_M_COMORBIDITIES = os.path.join(BASE_DIR,'caleb','aki','yaml','comorbidities.yaml')
 YAML_M_SURGERY = os.path.join(BASE_DIR,'caleb','aki','yaml','surgery.yaml')
 YAML_M_MEDICATIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','medications.yaml')
+
+# YAML files
+YAML_UNIT_CONVERSIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','unit_conversions.yaml')
+YAML_FEATURES = os.path.join(BASE_DIR,'caleb','aki','yaml','features.yaml')
+
 
 #PARQUET_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.parquet") # MOVER study population cohort
 # MOVER study population cohort: original classification
@@ -79,9 +83,17 @@ PARQUET_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_pos
 # MOVER study population cohort: alternative classification
 PARQUET_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.parquet")
 
+# HPHC study population cohort: original classification
+PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "hphc_cohort_postop_rolling_48h.parquet")
+# HPHC study population cohort: alternative classification
+PARQUET_HPHC_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "hphc_cohort_in_op_fixed_48h.parquet")
+
+
 # PO-AKI sensitivity analysis
 CSV_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_postop_rolling_48h.csv")
 CSV_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.csv")
+CSV_HPHC_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "hphc_cohort_postop_rolling_48h.csv")
+CSV_HPHC_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "hphc_cohort_in_op_fixed_48h.csv")
 
 # Built Files/directories for project
 OUTPUTS_DIR = os.path.join(PROJECT_DIR, "outputs")
@@ -142,4 +154,16 @@ HPHC_MORT_COLUMN_MAP = {
     'MortalitetInom90Dagar': 'MORTALITY_90D',
     'MortalitetStorreAn90Dagar': 'MORTALITY_AFTER_90D',
     'MortalitetStorreAn365Dagar': 'MORTALITY_AFTER_365D'
+}
+
+HPHC_CREA_COLUMN_MAP = {
+    'Behandlingsnummer': 'LOG_ID',
+    'Personnummer': 'MRN',
+    'undersokning': 'LAB_INVESTIGATION',
+    'provmaterial': 'SPECIMEN_TYPE',
+    'analysnamn': 'LAB_NAME',
+    'provtagning_datum': 'COLLECTION_DATE',
+    'provtagning_tid': 'COLLECTION_TIME',
+    'varde': 'OBSERVATION_VALUE',
+    'enhet': 'MEASUREMENT_UNITS'
 }

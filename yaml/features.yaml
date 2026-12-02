@@ -139,6 +139,23 @@ surgery:
     unit: min
     norm_range: null
 
+###############################################################################
+# Laboratory
+###############################################################################
+
+laboratory:
+  -
+    name: creatinine
+    full_name: Creatinine
+    domain: laboratory
+    source_table: patient_labs
+    source_column: LAB_NAME
+    source_values: [Creatinine]
+    transform: numeric
+    data_type: continuous
+    unit: mg/dL
+    norm_range: [0, 50]
+
 
 ###############################################################################
 # Hemodynamics
