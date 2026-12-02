@@ -93,3 +93,53 @@ CSV_MOVER_WAVE_FEATURES = os.path.join(OUT_DATASETS_DIR, "MOVER_wave_features.cs
 CSV_KARO_CATEGORIZED_PROCEDURES = os.path.join(OUT_DATASETS_DIR, "HPHC_CategorizedProcedures.csv")
 CSV_M_CATEGORIZED_PROCEDURES = os.path.join(OUT_DATASETS_DIR, "MOVER_CategorizedProcedures.csv")
 CSV_M_MAPPED_COMORBIDITIES = os.path.join(OUT_DATASETS_DIR, "MOVER_MappedComorbidities.csv")
+
+
+# ============================================================
+# HPHC to MOVER column mapping
+# ============================================================
+
+HPHC_MAIN_COLUMN_MAP = {
+
+    # Identifiers (pending confirmation)
+    'StudyId': 'STUDY_ID',
+    'beh_nr': 'LOG_ID',
+
+    # Surgery timestamps
+    'timestamp_kir_start': 'IN_OR_DTTM',
+    'timestamp_kir_stop': 'OUT_OR_DTTM',
+
+    # Anaesthesia timestamps
+    'timestamp_ane_start': 'AN_START_DATETIME',
+    'timestamp_ane_stop': 'AN_STOP_DATETIME',
+
+    # Patient demographics
+    'pat_age': 'BIRTH_DATE',
+    'pat_sex': 'SEX',
+    'pat_height': 'HEIGHT',
+    'pat_weight': 'WEIGHT',
+
+    # ASA classification
+    'pat_asa': 'ASA_RATING_C',
+
+    # Surgical procedure
+    'op_atg_namn': 'PRIMARY_PROCEDURE_NM',
+}
+
+HPHC_MORT_COLUMN_MAP = {
+    'Behandlingsnummer': 'LOG_ID',
+    'Personnummer': 'MRN',
+    'Operationsdatum': 'SURGERY_DATE',
+    'Avliden': 'MORTALITY',
+    'AvlidenTxt': 'MORTALITY_TEXT',
+    'AvlidenDatum': 'DEATH_DATE',
+    'MortalitetInomDagarEfterOp': 'DAYS_TO_DEATH',
+    'MortalitetInom1Dag': 'MORTALITY_1D',
+    'MortalitetInom7Dagar': 'MORTALITY_7D',
+    'MortalitetInom14Dagar': 'MORTALITY_14D',
+    'MortalitetInom30Dagar': 'MORTALITY_30D',
+    'MortalitetInom60Dagar': 'MORTALITY_60D',
+    'MortalitetInom90Dagar': 'MORTALITY_90D',
+    'MortalitetStorreAn90Dagar': 'MORTALITY_AFTER_90D',
+    'MortalitetStorreAn365Dagar': 'MORTALITY_AFTER_365D'
+}

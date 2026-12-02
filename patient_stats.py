@@ -6,16 +6,16 @@ def number_of_patients(df):
 def number_of_admissions(df):
     return df['LOG_ID'].nunique()
 
-def number_of_surgeries(df):
+def number_of_surgeries(df, datetime_format='%m/%d/%y %H:%M'):
     in_or = pd.to_datetime(
         df['IN_OR_DTTM'],
-        format='%m/%d/%y %H:%M',
+        format=datetime_format,
         errors='coerce'
     )
 
     out_or = pd.to_datetime(
         df['OUT_OR_DTTM'],
-        format='%m/%d/%y %H:%M',
+        format=datetime_format,
         errors='coerce'
     )
 
@@ -30,10 +30,10 @@ def number_of_surgeries(df):
 def number_of_gender(df, sex):
     return df[df['SEX'] == sex ]
 
-def patient_stats(df):
+def patient_stats(df, datetime_format='%m/%d/%y %H:%M'):
     print(f"Number of patients:    {number_of_patients(df):,}")
     print(f"Number of admissions:  {number_of_admissions(df):,}")
-    print(f"Number of surgeries:   {number_of_surgeries(df):,}")
+    print(f"Number of surgeries:   {number_of_surgeries(df, datetime_format=datetime_format):,}")
     """
     for sex in ['Female', 'Male']:
         df_sex = df[df['SEX'] == sex]

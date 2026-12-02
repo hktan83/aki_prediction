@@ -24,14 +24,14 @@ from mover_medications import *
 
 
 # Execution control
-RUN_COHORT_PREP = True
-RUN_AKI_CLASSIFICATION = True
+RUN_COHORT_PREP = False
+RUN_AKI_CLASSIFICATION = False
 RUN_COMORBIDITY = False
 RUN_SURGERY = False
 RUN_MEDICATIONS = False
 
 
-# testing
+# Proposed to change AKi stage 1 criteria increase of creatinine >= 0.3 within 48 hours from post-op to 
 ABSOLUTE_SCR_MODE = 'in_op_fixed_48h'
 
 if ABSOLUTE_SCR_MODE == 'postop_rolling_48h':
@@ -59,15 +59,9 @@ CHARACTERISTICS_COLUMNS = [
 ]
 
 
-
-# ==============================================================
-# Processing
-# Load information csv file for tabular data exploration
-#==============================================================
-df = pd.read_csv(CSV_M_INFORMATION)
-print("Before Exclusion criteria")
-patient_stats(df)
-
+# ============================================================
+# Helper functions
+# ============================================================
 
 def load_unit_conversions(yaml_path):
     """Load some pre-defined unit conversions into a table.
@@ -79,7 +73,6 @@ def load_unit_conversions(yaml_path):
         unit_conversions = yaml.safe_load(f)
 
     return unit_conversions
-
 
 
 # Convert height from feet and inches to meter
@@ -140,6 +133,22 @@ def compute_BMI(weight_kg, height_m):
     )
 
     return bmi.round(2)
+
+
+# Convert Float to Integer  
+def convert_to_int(df, column):
+    if (df[column].dropna() % 1 == 0).all():
+        return df[column].astype('Int64')
+    return df[column]
+
+# ==============================================================
+# Processing
+# Load information csv file for tabular data exploration
+#==============================================================
+df = pd.read_csv(CSV_M_INFORMATION)
+print("Before Exclusion criteria")
+patient_stats(df)
+
 
 if RUN_COHORT_PREP:
     ##########################
@@ -222,15 +231,6 @@ if RUN_COHORT_PREP:
 
 
     ################################
-    ##  Convert Float to Integer  ##
-    ################################
-    def convert_to_int(df, column):
-        if (df[column].dropna() % 1 == 0).all():
-            return df[column].astype('Int64')
-        return df[column]
-
-
-    ################################
     ##  Length of Stay (LOS).     ##
     ################################
 
@@ -249,7 +249,12 @@ if RUN_COHORT_PREP:
     )
 
     df_formatted['MORTALITY'] = df_formatted['MORTALITY'].astype('Int64')
+    
+    print("\nMortality distribution:")
+    print(df_formatted.drop_duplicates('LOG_ID')['MORTALITY'].value_counts(dropna=False))
 
+    print("\nAfter mortality integration:")
+    patient_stats(df_formatted, datetime_format='%Y-%m-%d %H:%M:%S')
 
     ################################
     ##      Surgery per patient   ##
