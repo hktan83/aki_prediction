@@ -16,7 +16,7 @@ from tqdm.auto import tqdm
 
 from config import *
 from cohort_stats import *
-from waveform_decode import decode_waveform_file
+from waveform_decode import *
 from patient_stats import patient_stats
 from aki_creatinine import compute_aki_flags
 from mover_comorbidities import *
@@ -24,7 +24,11 @@ from mover_surgery import *
 from mover_medications import *
 from mover_lab import *
 from mover_hemo import *
-
+from CSV_WAVES_FEATURES_HPHC import (
+    extract_art_features,
+    extract_ecg_features,
+    extract_ppg_features
+)
 
 # Execution control
 RUN_COHORT_PREP = False
@@ -142,8 +146,8 @@ def convert_to_int(df, column):
 # Load information csv file for tabular data exploration
 #==============================================================
 df = pd.read_csv(CSV_M_INFORMATION)
-print("Before Exclusion criteria")
-patient_stats(df)
+#print("Before Exclusion criteria")
+#patient_stats(df)
 
 
 if RUN_COHORT_PREP:
@@ -151,14 +155,9 @@ if RUN_COHORT_PREP:
     ##  Exclusion criteria  ##
     ##########################
     # 0. Identify LOG_ID associated with multiple patients
-    conflicting_log_ids = (
-        df.groupby('LOG_ID')['MRN']
-        .nunique()
-    )
+    conflicting_log_ids = (df.groupby('LOG_ID')['MRN'].nunique())
 
-    conflicting_log_ids = conflicting_log_ids[
-        conflicting_log_ids > 1
-    ].index
+    conflicting_log_ids = conflicting_log_ids[conflicting_log_ids > 1].index
 
     print(f"\nConflicting LOG_ID: {len(conflicting_log_ids):,}")
 
@@ -1388,72 +1387,22 @@ if RUN_WAVEFORM:
 
 if RUN_WAVEFORM:
 
-    df_waveform_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS )
+    df_waveform_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
 
-    ################################
-    ## Raw waveform extraction test
-    ################################
-
-    sample_files = (
-        df_waveform_aligned["filepath"]
-        .drop_duplicates()
-        .sample(n=10, random_state=42)
+    df_wave_features = extract_waveform_features(
+        df_waveform_aligned,
+        checkpoint_every=100
     )
 
-    records = []
+    print("\nWaveform feature availability (%):")
 
-    for filepath in tqdm(
-        sample_files,
-        desc="Decoding sample waveforms",
-        unit="file"
-    ):
-
-        segments = decode_waveform_file(filepath)
-
-        for segment in segments:
-
-            records.append({
-                key: value
-                for key, value in segment.items()
-                if key != "raw_values"
-            })
-
-    df_waveform_test = pd.DataFrame(records)
-
-    print("\nDecoded waveform segments:")
-    print(f"Total segments: {len(df_waveform_test):,}")
-
-    if not df_waveform_test.empty:
-
-        print("\nAvailable waveform channels:")
-        print(df_waveform_test["channel"].value_counts())
-
-        print("\nSampling frequencies:")
-        print(
-            df_waveform_test.groupby("channel")
-            ["sample_rate_hz"].unique()
-        )
-
-        print("\nWaveform calibration:")
-        print(
-            df_waveform_test[
-                [
-                    "channel",
-                    "gain_original",
-                    "gain_corrected",
-                    "offset"
-                ]
-            ].drop_duplicates().to_string(index=False)
-        )
-
-        print("\nSample count mismatch:")
-        print(
-            (
-                df_waveform_test["expected_points"]
-                != df_waveform_test["decoded_points"]
-            ).sum()
-        )
-
+    print(
+        df_wave_features.notna()
+        .mean()
+        .mul(100)
+        .round(2)
+        .to_string()
+    )
 
 
 ###################################################

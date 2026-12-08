@@ -26,7 +26,7 @@ from scipy.ndimage import binary_dilation
 from scipy.ndimage import uniform_filter1d
 
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
-from Wave_v2 import PatientData, WaveSequence, WaveList
+#from Wave_v2 import PatientData, WaveSequence, WaveList
 
 def run_command(command):
     """Helper for parallel execution."""
@@ -188,11 +188,13 @@ def butter_bandpass(lowcut, highcut, fs, order=4):
     high = highcut / nyq
     return butter(order, [low, high], analog=False, btype='band', output='sos')
 
+
 def butter_lowpass(highcut, fs, order=4):
     """Creates a Butterworth lowpass filter using SOS."""
     nyq = 0.5 * fs
     high = highcut / nyq
     return butter(order, high, analog=False, btype='low', output='sos')
+
 
 def compute_sliding_window_mask(values, fs, window_sec, threshold_func=None, overlap:float = 0.5):
     """Evaluates a generic boolean threshold function over overlapping sliding windows."""
@@ -227,6 +229,7 @@ def compute_sliding_window_mask(values, fs, window_sec, threshold_func=None, ove
             
     return mask
 
+
 def expand_mask(mask, buffer_samples):
     """Expands invalid regions (False) by a specified buffer using binary dilation."""
     if buffer_samples <= 0 or mask.all():
@@ -237,6 +240,7 @@ def expand_mask(mask, buffer_samples):
         structure=np.ones(buffer_samples * 2 + 1)
     )
     return ~expanded_artifacts
+
 
 def process_contiguous_blocks(sig, fs, min_sec, process_func):
     """Applies a filter/process function exclusively to valid contiguous blocks to prevent NaN propagation."""
@@ -259,7 +263,8 @@ def process_contiguous_blocks(sig, fs, min_sec, process_func):
 # 1. Invasive Arterial Blood Pressure (ART)
 # -------------------------------------------------------------------------
 def process_abp(wave_seq, verbose=False):
-    fs = int(1000 / wave_seq.samplePeriod) # Target: 125 Hz
+    #fs = int(1000 / wave_seq.samplePeriod) # Target: 125 Hz
+    fs = round(1000 / wave_seq.samplePeriod)
     raw_sig = wave_seq.real_values()
     N = len(raw_sig)
     
@@ -356,7 +361,8 @@ def process_abp(wave_seq, verbose=False):
 # 2. Single-Lead Electrocardiogram (ECG - Lead II)
 # -------------------------------------------------------------------------
 def process_ecg(wave_seq, verbose=False):
-    fs = int(1000 / wave_seq.samplePeriod) # Target: 500 Hz
+    #fs = int(1000 / wave_seq.samplePeriod) # Target: 500 Hz
+    fs = round(1000 / wave_seq.samplePeriod)
     raw_sig = wave_seq.real_values()
     N = len(raw_sig)
     
@@ -370,14 +376,43 @@ def process_ecg(wave_seq, verbose=False):
         raw_valid = np.count_nonzero(~np.isnan(raw_sig))
         print(f"0. Initial Raw Signal:           {raw_valid:8d} / {N} samples ({raw_valid/N*100:6.2f}% valid)")
 
+    '''
     # Step 2: Powerline & Baseline Wander Removal
     # 50 Hz Notch, Q=30
     b, a = iirnotch(50.0, 30.0, fs)
     nyq = fs / 2.0
-    sos_notch = butter(2, [49/nyq, 51/nyq], btype='bandstop', output='sos')
-    # Step 3: Morphology Bandpass (0.05 - 150 Hz)
-    sos_bp = butter_bandpass(0.05, 150.0, fs, order=4)
 
+    # Step 3: Morphology Bandpass (0.05 - 150 Hz)
+    sos_bp = butter_bandpass(
+        0.05, highcut, fs, order=4
+    )
+    # Powerline interference: nominal US frequency
+    sos_notch = butter(
+        2,
+        [59 / nyq, 61 / nyq],
+        btype="bandstop",
+        output="sos"
+    )
+    '''
+
+    # Step 2: Powerline & Baseline Wander Removal
+    nyq = fs / 2.0
+
+    sos_notch = butter(
+        2,
+        [59 / nyq, 61 / nyq],
+        btype="bandstop",
+        output="sos"
+    )
+
+    # Step 3: Adaptive Morphology Bandpass
+    highcut = min(150.0, nyq * 0.9)
+
+    sos_bp = butter_bandpass(
+        0.05, highcut, fs, order=4
+    )
+
+    
     # Dual Median Filtering for baseline wander (200ms -> 600ms)
     med1_sz = int(0.2 * fs) | 1  # Ensure odd
     med2_sz = int(0.6 * fs) | 1  # Ensure odd
@@ -454,7 +489,8 @@ def process_ecg(wave_seq, verbose=False):
 # 3. Photoplethysmogram (PPG)
 # -------------------------------------------------------------------------
 def process_ppg(wave_seq, verbose=False):
-    fs = int(1000 / wave_seq.samplePeriod) # Target: 125 Hz
+    #fs = int(1000 / wave_seq.samplePeriod) # Target: 125 Hz
+    fs = round(1000 / wave_seq.samplePeriod)
     raw_sig = wave_seq.real_values()
     N = len(raw_sig)
     

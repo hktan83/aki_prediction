@@ -90,6 +90,9 @@ PARQUET_M_HEMO_ALIGNED = os.path.join(CACHE_PATH, "mover_hemo_aligned.parquet")
 PARQUET_M_HEMO_COUNTS = os.path.join(CACHE_PATH, "mover_hemo_counts.parquet")
 PARQUET_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.parquet")
 PARQUET_M_WAVEFORM_ALIGNED_TS = os.path.join(CACHE_PATH, "mover_waveform_aligned_ts.parquet")
+PARQUET_M_WAVEFORM_RAW = os.path.join(CACHE_PATH, "mover_waveform_raw.parquet")
+PARQUET_M_WAVE_FEATURES = os.path.join(CACHE_PATH, "mover_wave_features.parquet")
+
 
 CSV_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.csv")
 CSV_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.csv")
@@ -101,6 +104,8 @@ CSV_M_HEMO_VALIDATION = os.path.join(CACHE_PATH, "mover_hemo_validation.csv") # 
 CSV_M_HEMO_AVAI = os.path.join(CACHE_PATH, "mover_hemo_availability.csv")
 CSV_M_HEMO_INTERVALS = os.path.join(CACHE_PATH, "mover_hemo_intervals.csv") # Sampling interval analysis
 CSV_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.csv")
+CSV_M_WAVEFORM_ERRORS = os.path.join(CACHE_PATH, "mover_waveform_errors.csv")
+CSV_M_WAVE_FEATURE_ERRORS = os.path.join(CACHE_PATH, "mover_wave_feature_errors.csv")
 
 
 # YAML files
