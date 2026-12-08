@@ -141,6 +141,21 @@ surgery:
 
 ###############################################################################
 # Laboratory
+#
+# Measurement range references:
+#
+# 1. Previous LiSep LSTM study supplementary materials.
+#
+# 2. Bennett et al. (2023).
+#    ricu: R's interface to intensive care data.
+#    GigaScience, 12, giad041.
+#    DOI: 10.1093/gigascience/giad041
+#
+#    Source:
+#    https://github.com/eth-mds/ricu/blob/main/inst/extdata/config/concept-dict.R
+#
+# norm_range represents acceptable measurement limits for
+# data preprocessing, not clinical normal reference ranges.
 ###############################################################################
 
 laboratory:
@@ -148,15 +163,284 @@ laboratory:
     name: creatinine
     full_name: Creatinine
     domain: laboratory
-    source_table: patient_labs
-    source_column: LAB_NAME
-    source_values: [Creatinine]
     transform: numeric
     data_type: continuous
     unit: mg/dL
     norm_range: [0, 50]
 
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_NAME
+        source_values: [Creatinine]
+
+      HPHC:
+        source_table: TC_Kreatinin_260601_ps
+        source_column: LAB_NAME
+        source_values: [Kreatinin]
+  -
+    name: hemoglobin
+    full_name: Hemoglobin
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: g/L
+    norm_range: [3, 20]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['30350-3']
+
+      HPHC: null
+
+  -
+    name: hematocrit
+    full_name: Hematocrit
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: '%'
+    norm_range: [1, 50]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['20570-8']
+
+      HPHC: null
+
+  -
+    name: platelets
+    full_name: Platelet Count
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: K/µL
+    norm_range: [1, 1000]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['26515-7']
+
+      HPHC: null
+
+  -
+    name: wbc
+    full_name: White Blood Cell Count
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: K/µL
+    norm_range: [0.1, 100]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['33256-9']
+
+      HPHC: null
+
+  -
+    name: potassium
+    full_name: Potassium
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: mmol/L
+    norm_range: [1.5, 10]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['2823-3']
+
+      HPHC: null
+
+  -
+    name: sodium
+    full_name: Sodium
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: mmol/L
+    norm_range: [110, 165]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['2951-2']
+
+      HPHC: null
+
+  -
+    name: chloride
+    full_name: Chloride
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: mmol/L
+    norm_range: [80, 130]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['2075-0']
+
+      HPHC: null
+
+  -
+    name: bicarbonate
+    full_name: Bicarbonate / Total CO2
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: mEq/L
+    norm_range: [5, 40]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['2028-9']
+
+      HPHC: null
+
+  -
+    name: glucose
+    full_name: Glucose
+    domain: laboratory
+    transform: numeric
+    data_type: continuous
+    unit: mmol/L
+    norm_range: [0, 1000]
+
+    sources:
+      MOVER:
+        source_table: patient_labs
+        source_column: LAB_CODE
+        source_values: ['2345-7']
+
+      HPHC: null
+
 
 ###############################################################################
 # Hemodynamics
+#
+# Measurement range reference:
+# Previous LiSep LSTM study supplementary materials.
+#
+# norm_range represents acceptable measurement limits for
+# data preprocessing, not clinical normal reference ranges.
 ###############################################################################
+
+hemodynamics:
+  -
+    name: sbp
+    full_name: Systolic Blood Pressure
+    domain: hemodynamics
+    transform: systolic_bp
+    data_type: continuous
+    unit: mmHg
+    norm_range: [30, 300]
+
+    sources:
+      MOVER:
+        source_table: patient_measurements
+        source_column: FLO_DISPLAY_NAME
+        source_values: ['Arterial Line BP (ART)', 'BP-ART A-line']
+
+      HPHC: null
+
+  -
+    name: dbp
+    full_name: Diastolic Blood Pressure
+    domain: hemodynamics
+    transform: diastolic_bp
+    data_type: continuous
+    unit: mmHg
+    norm_range: [10, 120]
+
+    sources:
+      MOVER:
+        source_table: patient_measurements
+        source_column: FLO_DISPLAY_NAME
+        source_values: ['Arterial Line BP (ART)', 'BP-ART A-line']
+
+      HPHC: null
+
+  -
+    name: map
+    full_name: Mean Arterial Pressure
+    domain: hemodynamics
+    transform: numeric
+    data_type: continuous
+    unit: mmHg
+    norm_range: [20, 150]
+
+    sources:
+      MOVER:
+        source_table: patient_measurements
+        source_column: FLO_DISPLAY_NAME
+        source_values: ['Arterial Line MAP (ART)', 'MAP-ART A-line']
+
+      HPHC: null
+
+  -
+    name: hr
+    full_name: Heart Rate
+    domain: hemodynamics
+    transform: numeric
+    data_type: continuous
+    unit: bpm
+    norm_range: [10, 320]
+
+    sources:
+      MOVER:
+        source_table: patient_measurements
+        source_column: FLO_DISPLAY_NAME
+        source_values: ['Heart Rate']
+
+      HPHC: null
+
+  -
+    name: pulse_rate
+    full_name: Pulse Rate
+    domain: hemodynamics
+    transform: numeric
+    data_type: continuous
+    unit: bpm
+    norm_range: [10, 320]
+
+    sources:
+      MOVER:
+        source_table: patient_measurements
+        source_column: FLO_DISPLAY_NAME
+        source_values: ['Pulse']
+
+      HPHC: null
+
+  -
+    name: spo2
+    full_name: Peripheral Oxygen Saturation
+    domain: hemodynamics
+    transform: numeric
+    data_type: continuous
+    unit: '%'
+    norm_range: [20, 100]
+
+    sources:
+      MOVER:
+        source_table: patient_measurements
+        source_column: FLO_DISPLAY_NAME
+        source_values: ['SpO2']
+
+      HPHC: null

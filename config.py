@@ -55,7 +55,7 @@ CSV_HPHC_TROPO = os.path.join(METADATA_DIR_HPHC, "TC_Troponin_260601_ps.csv")
 CSV_HPHC_CHAR = os.path.join(METADATA_DIR_HPHC, "Op_Charlson_Score_260601_ps.csv")
 
 
-# MOVER dirs/files
+# MOVER source dirs/files
 TABULAR_DATA_DIR_M = os.path.join(DATA_FOLDER_MOVER, "EPIC_EMR", "EMR")
 CSV_M_ID_MAPPING = os.path.join(DATA_FOLDER_MOVER, 'EPIC_MRN_PAT_ID.csv')
 CSV_M_INFORMATION = os.path.join(TABULAR_DATA_DIR_M, "patient_information.csv")
@@ -65,35 +65,71 @@ CSV_M_LABS = os.path.join(TABULAR_DATA_DIR_M, "patient_labs.csv")
 CSV_M_HISTORY = os.path.join(TABULAR_DATA_DIR_M, "patient_history.csv")
 CSV_M_CODING = os.path.join(TABULAR_DATA_DIR_M, "patient_coding.csv")
 CSV_M_VISIT = os.path.join(TABULAR_DATA_DIR_M, "patient_visit.csv")
-CSV_M_PROCEDURE_EVENTS = os.path.join(TABULAR_DATA_DIR_M, "patient_procedure_events.csv")
+CSV_M_PROCEDURE_EVENTS = os.path.join(TABULAR_DATA_DIR_M, "patient_procedure events.csv")
 CSV_M_POP_COMPLICATIONS = os.path.join(TABULAR_DATA_DIR_M, "patient_post_op_complications.csv")
+
+CSV_M_LAB_AVAI = os.path.join(CACHE_PATH, "mover_lab_avai.csv")
+CSV_M_HEMO_INVENTORY = os.path.join(CACHE_PATH, "mover_hemo_inventory.csv")
+
 
 YAML_M_COMORBIDITIES = os.path.join(BASE_DIR,'caleb','aki','yaml','comorbidities.yaml')
 YAML_M_SURGERY = os.path.join(BASE_DIR,'caleb','aki','yaml','surgery.yaml')
 YAML_M_MEDICATIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','medications.yaml')
+
+# MOVER source dirs/files
+PARQUET_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.parquet")
+PARQUET_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.parquet")
+PARQUET_M_SURGERY = os.path.join(CACHE_PATH, "mover_surgery.parquet")
+PARQUET_M_MEDICATIONS_FEATURES = os.path.join(CACHE_PATH, "mover_medications.parquet")
+PARQUET_M_LABS = os.path.join(CACHE_PATH, "patient_labs.parquet")
+PARQUET_M_LAB_COUNTS = os.path.join(CACHE_PATH, "mover_lab_counts.parquet")
+PARQUET_M_HEMO = os.path.join(CACHE_PATH, "mover_hemo.parquet") # Measurement inventory
+PARQUET_M_HEMO_DUP = os.path.join(CACHE_PATH, "mover_hemo_dup.parquet") # deduplication of haemodynamic data
+PARQUET_M_HEMO_PARSED = os.path.join(CACHE_PATH, "mover_hemo_parsed.parquet") # Validated numerical measurements
+PARQUET_M_HEMO_ALIGNED = os.path.join(CACHE_PATH, "mover_hemo_aligned.parquet")
+PARQUET_M_HEMO_COUNTS = os.path.join(CACHE_PATH, "mover_hemo_counts.parquet")
+PARQUET_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.parquet")
+PARQUET_M_WAVEFORM_ALIGNED_TS = os.path.join(CACHE_PATH, "mover_waveform_aligned_ts.parquet")
+
+CSV_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.csv")
+CSV_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.csv")
+CSV_M_SURGERY = os.path.join(CACHE_PATH, "mover_surgery.csv")
+CSV_M_MEDICATIONS_FEATURES = os.path.join(CACHE_PATH, "mover_medications.csv")
+CSV_M_LABORATORY_INVENTORY = os.path.join(CACHE_PATH, "mover_laboratory_inventory.csv")
+CSV_M_HEMO_INVENTORY = os.path.join(CACHE_PATH, "mover_hemo_inventory.csv")
+CSV_M_HEMO_VALIDATION = os.path.join(CACHE_PATH, "mover_hemo_validation.csv") # Measurement validation summary
+CSV_M_HEMO_AVAI = os.path.join(CACHE_PATH, "mover_hemo_availability.csv")
+CSV_M_HEMO_INTERVALS = os.path.join(CACHE_PATH, "mover_hemo_intervals.csv") # Sampling interval analysis
+CSV_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.csv")
+
 
 # YAML files
 YAML_UNIT_CONVERSIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','unit_conversions.yaml')
 YAML_FEATURES = os.path.join(BASE_DIR,'caleb','aki','yaml','features.yaml')
 
 
-#PARQUET_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.parquet") # MOVER study population cohort
+# Study population cohort caches
+PARQUET_HPHC_COHORT = os.path.join(CACHE_PATH, "hphc_cohort.parquet")
+# Study population cohort CSV
+CSV_HPHC_COHORT = os.path.join(CACHE_PATH, "hphc_cohort.csv")
+
 # MOVER study population cohort: original classification
-PARQUET_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_postop_rolling_48h.parquet")
+#PARQUET_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_postop_rolling_48h.parquet")
 # MOVER study population cohort: alternative classification
-PARQUET_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.parquet")
+#PARQUET_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.parquet")
 
 # HPHC study population cohort: original classification
-PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "hphc_cohort_postop_rolling_48h.parquet")
+#PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "hphc_cohort_postop_rolling_48h.parquet")
 # HPHC study population cohort: alternative classification
-PARQUET_HPHC_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "hphc_cohort_in_op_fixed_48h.parquet")
+#PARQUET_HPHC_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "hphc_cohort_in_op_fixed_48h.parquet")
 
-
+"""
 # PO-AKI sensitivity analysis
 CSV_M_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "mover_cohort_postop_rolling_48h.csv")
 CSV_M_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "mover_cohort_in_op_fixed_48h.csv")
 CSV_HPHC_COHORT_POSTOP_ROLLING_48H = os.path.join(CACHE_PATH, "hphc_cohort_postop_rolling_48h.csv")
 CSV_HPHC_COHORT_IN_OP_FIXED_48H = os.path.join(CACHE_PATH, "hphc_cohort_in_op_fixed_48h.csv")
+"""
 
 # Built Files/directories for project
 OUTPUTS_DIR = os.path.join(PROJECT_DIR, "outputs")

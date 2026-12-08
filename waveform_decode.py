@@ -1,5 +1,7 @@
 import xml.etree.ElementTree as ET
 import base64
+import gzip
+import numpy as np
 #--------------------------------------------------------
 def set_bit(v, index, x):
     """
@@ -13,6 +15,81 @@ def set_bit(v, index, x):
     return v            # Return the result, we're done.
 
 #--------------------------------------------------------
+
+
+def decode_waveform_file(xml_filename):
+
+    waveform_segments = []
+
+    # Support compressed and uncompressed XML
+    if str(xml_filename).endswith(".gz"):
+        with gzip.open(xml_filename, "rb") as file:
+            root = ET.parse(file).getroot()
+    else:
+        root = ET.parse(xml_filename).getroot()
+
+    # Preserve recording timestamps
+    for cpc in root.findall(".//cpc"):
+
+        timestamp = cpc.get("datetime")
+        timezone_offset = cpc.get("tzoffset")
+
+        for mg in cpc.findall(".//mg"):
+
+            channel = mg.get("name")
+
+            metadata = {
+                m.get("name"): (m.text or "").strip()
+                for m in mg.findall("m")
+            }
+
+            wave_b64 = metadata.get("Wave")
+
+            if not wave_b64:
+                continue
+
+            # Decode signed 16-bit little-endian samples
+            wave_bytes = base64.b64decode(wave_b64)
+
+            raw_values = np.frombuffer(
+                wave_bytes,
+                dtype="<i2"
+            ).copy()
+
+            gain_original = float(
+                metadata["Gain"]
+            ) if metadata.get("Gain") else np.nan
+
+            offset = float(
+                metadata["Offset"]
+            ) if metadata.get("Offset") else np.nan
+
+            # Preserve existing MOVER gain corrections
+            gain_corrected = {
+                "GE_ART": 0.25,
+                "INVP1": 0.01
+            }.get(channel, gain_original)
+
+            hz = float(metadata.get("Hz") or 0)
+            points = int(metadata.get("Points") or 0)
+
+            waveform_segments.append({
+                "channel": channel,
+                "timestamp": timestamp,
+                "timezone_offset": timezone_offset,
+                "sample_rate_hz": hz,
+                "expected_points": points,
+                "decoded_points": len(raw_values),
+                "gain_original": gain_original,
+                "gain_corrected": gain_corrected,
+                "offset": offset,
+                "raw_values": raw_values
+            })
+
+    return waveform_segments
+
+
+
 def process_waveform_file(xml_filename):
     # 1. Parse the XML file
     tree = ET.parse(xml_filename)

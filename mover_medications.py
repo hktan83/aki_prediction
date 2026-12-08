@@ -1,8 +1,7 @@
-
 import re
 import yaml
 import pandas as pd
-
+from tqdm.auto import tqdm
 from config import *
 
 
@@ -47,9 +46,17 @@ def classify_medications(df_cohort, df_medications):
     classified_medications = []
 
     # Classify each medication category independently
-    for category in medication_definitions:
+
+    pbar = tqdm(
+        medication_definitions,
+        desc="Classifying medications",
+        unit="category"
+    )
+    for category in pbar:
 
         category_name = category["name"]
+        pbar.set_postfix_str(category_name)
+
         keywords = category["keywords"]
         exclude_keywords = category.get("exclude_keywords", [])
 

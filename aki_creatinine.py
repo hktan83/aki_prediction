@@ -13,10 +13,8 @@ import pandas as pd
 import yaml
 from config import (
     YAML_FEATURES,
-    PARQUET_M_COHORT_POSTOP_ROLLING_48H,
-    PARQUET_M_COHORT_IN_OP_FIXED_48H,
-    PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H,
-    PARQUET_HPHC_COHORT_IN_OP_FIXED_48H,
+    PARQUET_M_COHORT,
+    PARQUET_HPHC_COHORT,
 )
 
 
@@ -424,29 +422,18 @@ def compute_aki_flags(df_formatted, df_labs,
     force_recompute=True for all intermediate tables or when inputs change.
     Supply the original, unclassified cohort for each mode.
     """
-    '''
-    if absolute_scr_mode == 'postop_rolling_48h':
-        cache_file = Path(PARQUET_M_COHORT_POSTOP_ROLLING_48H)
-    elif absolute_scr_mode == 'in_op_fixed_48h':
-        cache_file = Path(PARQUET_M_COHORT_IN_OP_FIXED_48H)
-    else:
-        raise ValueError(f'Invalid absolute_scr_mode: {absolute_scr_mode}')
-    '''
+    # Use original classification for both datasets
+    if absolute_scr_mode != 'postop_rolling_48h':
+        raise ValueError(
+            'Only postop_rolling_48h is supported in the active workflow'
+        )
+
+    # Select dataset-specific cache
     if dataset == 'MOVER':
-        if absolute_scr_mode == 'postop_rolling_48h':
-            cache_file = Path(PARQUET_M_COHORT_POSTOP_ROLLING_48H)
-        elif absolute_scr_mode == 'in_op_fixed_48h':
-            cache_file = Path(PARQUET_M_COHORT_IN_OP_FIXED_48H)
-        else:
-            raise ValueError(f'Invalid absolute_scr_mode: {absolute_scr_mode}')
+        cache_file = Path(PARQUET_M_COHORT)
 
     elif dataset == 'HPHC':
-        if absolute_scr_mode == 'postop_rolling_48h':
-            cache_file = Path(PARQUET_HPHC_COHORT_POSTOP_ROLLING_48H)
-        elif absolute_scr_mode == 'in_op_fixed_48h':
-            cache_file = Path(PARQUET_HPHC_COHORT_IN_OP_FIXED_48H)
-        else:
-            raise ValueError(f'Invalid absolute_scr_mode: {absolute_scr_mode}')
+        cache_file = Path(PARQUET_HPHC_COHORT)
 
     else:
         raise ValueError(f'Invalid dataset: {dataset}')
@@ -480,6 +467,9 @@ def compute_aki_flags(df_formatted, df_labs,
     outcome_df, aki_details = _build_aki_details(results, validation)
     df_formatted = df_formatted.merge(outcome_df, on=['MRN', 'LOG_ID'],
                                       how='inner', validate='many_to_one')
+
+    # Restrict to PO-AKI eligible surgical admissions
+    df_formatted = df_formatted[df_formatted['po_aki_eligible'] == 1].copy()
 
     # Save cohort and intermediate AKI details
     _save_aki_cache(cache_file, df_formatted, aki_details)
