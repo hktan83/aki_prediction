@@ -40,7 +40,9 @@ RUN_LABORATORY = False
 RUN_HEMO = False
 RUN_WAVEFORM_EXPLORE = False
 RUN_WAVEFORM = True
-
+RUN_HEMO_NUM_FEATURES = False
+RUN_HEMO_CONSOLIDATION = False
+RUN_HEMO_SUMMARY = False
 
 # Proposed to change AKi stage 1 criteria increase of creatinine >= 0.3 within 48 hours from post-op to 
 ABSOLUTE_SCR_MODE = 'postop_rolling_48h'
@@ -1384,26 +1386,197 @@ if RUN_WAVEFORM:
     print("\nAligned waveform inventory saved.")
 '''
 
+'''
+if RUN_WAVEFORM:
+
+    df = pd.read_parquet(
+        PARQUET_M_WAVE_FEATURES
+    )
+
+    print(f"\nTotal procedures: {len(df):,}")
+
+    ################################
+    ## Valid waveform coverage
+    ################################
+
+    for signal in ["ABP", "ECG", "PPG"]:
+
+        coverage = df[f"{signal}_coverage_pct"]
+        available = coverage > 0
+
+        print(f"\n{signal} waveform coverage")
+
+        print(
+            f"Procedures with valid signal: "
+            f"{available.sum():,} "
+            f"({available.mean() * 100:.2f}%)"
+        )
+
+        print(
+            f"Procedures without valid signal: "
+            f"{(~available).sum():,}"
+        )
+
+        print("\nCoverage among available procedures (%):")
+
+        print(
+            coverage[available].describe(
+                percentiles=[0.10, 0.25, 0.50, 0.75, 0.90]
+            ).round(2)
+        )
+
+        for threshold in [5, 10, 25, 50, 75, 90]:
+
+            count = (coverage >= threshold).sum()
+
+            print(
+                f"Coverage >= {threshold:2d}%: "
+                f"{count:,} procedures "
+                f"({count / len(df) * 100:.2f}%)"
+            )
+
+    ################################
+    ## Combined feature availability
+    ################################
+
+    availability = pd.DataFrame({
+        "ABP": df["MAP_min"].notna(),
+        "ECG": df["SDNN"].notna(),
+        "PPG": df["PWAV"].notna()
+    })
+
+    print("\nCombined feature availability:")
+
+    print(
+        availability.value_counts()
+        .rename("procedures")
+        .reset_index()
+        .to_string(index=False)
+    )
+
+    print(
+        f"\nAt least one signal available: "
+        f"{availability.any(axis=1).sum():,}"
+    )
+
+    print(
+        f"All three signals available: "
+        f"{availability.all(axis=1).sum():,}"
+    )
+
+    ################################
+    ## Failed procedures
+    ################################
+
+    if os.path.exists(CSV_M_WAVE_FEATURE_ERRORS):
+
+        df_errors = pd.read_csv(
+            CSV_M_WAVE_FEATURE_ERRORS
+        )
+
+        print("\nFailed procedures:")
+
+        print(df_errors.to_string(index=False))
+
+    ################################
+    ## Availability by recording type
+    ################################
+
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+
+    df_recording = (
+        df_aligned
+        .groupby("LOG_ID")["recording_type"]
+        .agg(lambda x: "+".join(sorted(set(x.dropna()))))
+        .reset_index()
+    )
+
+    df_comparison = df.merge(
+        df_recording,
+        on="LOG_ID",
+        how="left",
+        validate="one_to_one"
+    )
+
+    df_comparison["ABP_available"] = (df_comparison["MAP_min"].notna())
+
+    df_comparison["ECG_available"] = (df_comparison["SDNN"].notna())
+
+    df_comparison["PPG_available"] = (df_comparison["PWAV"].notna())
+
+    df_comparison["any_available"] = (
+        df_comparison[
+            [
+                "ABP_available",
+                "ECG_available",
+                "PPG_available"
+            ]
+        ].any(axis=1)
+    )
+
+    summary = df_comparison.groupby(
+        "recording_type"
+    ).agg(
+        procedures=("LOG_ID", "size"),
+        ABP=("ABP_available", "sum"),
+        ECG=("ECG_available", "sum"),
+        PPG=("PPG_available", "sum"),
+        Any=("any_available", "sum")
+    )
+
+    for signal in ["ABP", "ECG", "PPG", "Any"]:
+
+        summary[f"{signal}_pct"] = (
+            summary[signal]
+            / summary["procedures"] * 100
+        ).round(2)
+
+    print("\nFeature availability by recording type:")
+    print(summary.to_string())
+'''
 
 if RUN_WAVEFORM:
 
-    df_waveform_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df_waveform_aligned = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
 
     df_wave_features = extract_waveform_features(
         df_waveform_aligned,
         checkpoint_every=100
     )
 
-    print("\nWaveform feature availability (%):")
+
+
+###############################################################################
+# Numerical haemodynamic feature extraction
+###############################################################################
+
+if RUN_HEMO_NUM_FEATURES:
+
+    df_hemo_num_features = (
+        extract_hemo_numerical_features(force=True)
+    )
+
+    print("\nNumerical haemodynamic feature dataset:")
 
     print(
-        df_wave_features.notna()
-        .mean()
-        .mul(100)
-        .round(2)
+        df_hemo_num_features.head()
+        .T
         .to_string()
     )
 
+
+if RUN_HEMO_CONSOLIDATION:
+
+    df_cohort = pd.read_parquet(PARQUET_M_COHORT)
+    df_hemo_features = consolidate_hemo_features(df_cohort)
+
+
+if RUN_HEMO_SUMMARY:
+
+    df_hemo_summary = summarise_hemo_features()
+    df_hemo_summary.to_csv(CSV_M_HEMO_SUMMARY)
 
 ###################################################
 ##      Compile cohort characteristics           ##

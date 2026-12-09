@@ -89,9 +89,7 @@ def extract_waveforms(df_waveform_aligned, batch_size=10_000):
 
             try:
 
-                segments = decode_waveform_file(
-                    row.filepath
-                )
+                segments = decode_waveform_file(row.filepath)
 
             except Exception as e:
 
@@ -346,9 +344,17 @@ def reconstruct_waveforms(df_segments):
 
             timestamp = row.timestamp
 
+            raw = np.asarray(row.raw_values, dtype=np.float64)
+
+            # Reject invalid digital ABP samples
+            # Removes the observed invalid digital value before calibration while 
+            # preserving the original sample positions and recording duration.
+            if channel in ["INVP1", "GE_ART"]:
+
+                raw[np.isin(raw, [-32768, -32767])] = np.nan
+
             calibrated = (
-                np.asarray(row.raw_values, dtype=np.float64)
-                * row.gain_corrected
+                raw * row.gain_corrected
                 + row.offset
             )
 
@@ -594,7 +600,12 @@ def compute_waveform_features(filtered, surgery_minutes):
             .mean()
             .to_numpy()
         )
-
+        # Final physiological MAP safeguard
+        map_sig[
+            ~np.isfinite(map_sig)
+            | (map_sig < 20)
+            | (map_sig > 200)
+        ] = np.nan
         map_blocks.append((map_sig, fs))
 
     if map_blocks:
@@ -815,9 +826,7 @@ def process_waveform_procedure(df_procedure):
     surgery_start = df_procedure["IN_OR_DTTM"].iloc[0]
     surgery_end = df_procedure["OUT_OR_DTTM"].iloc[0]
 
-    surgery_minutes = (
-        surgery_end - surgery_start
-    ).total_seconds() / 60
+    surgery_minutes = (surgery_end - surgery_start).total_seconds() / 60
 
     if surgery_minutes <= 0:
         raise ValueError("Invalid surgery duration")
@@ -899,13 +908,9 @@ def process_waveform_procedure(df_procedure):
             for block in filtered.get(channel, []):
 
                 fs = block["sample_rate_hz"]
-                valid = np.isfinite(
-                    block["values_filtered"]
-                )
+                valid = np.isfinite(block["values_filtered"])
 
-                edges = np.diff(
-                    np.r_[False, valid, False].astype(int)
-                )
+                edges = np.diff(np.r_[False, valid, False].astype(int))
 
                 starts = np.where(edges == 1)[0]
                 ends = np.where(edges == -1)[0]
@@ -927,9 +932,7 @@ def process_waveform_procedure(df_procedure):
 
             if merged and start <= merged[-1][1]:
 
-                merged[-1][1] = max(
-                    merged[-1][1], end
-                )
+                merged[-1][1] = max(merged[-1][1], end)
 
             else:
                 merged.append([start, end])
@@ -940,10 +943,7 @@ def process_waveform_procedure(df_procedure):
         )
 
         coverage[f"{signal}_valid_mins"] = valid_minutes
-
-        coverage[f"{signal}_coverage_pct"] = (
-            100 * valid_minutes / surgery_minutes
-        )
+        coverage[f"{signal}_coverage_pct"] = (100 * valid_minutes / surgery_minutes)
 
     return {
         "LOG_ID": log_id,
@@ -965,10 +965,7 @@ def extract_waveform_features(
     # Resume from existing checkpoint
     if os.path.exists(PARQUET_M_WAVE_FEATURES):
 
-        df_existing = pd.read_parquet(
-            PARQUET_M_WAVE_FEATURES
-        )
-
+        df_existing = pd.read_parquet(PARQUET_M_WAVE_FEATURES)
         results = df_existing.to_dict("records")
         completed = set(df_existing["LOG_ID"])
 
@@ -983,9 +980,7 @@ def extract_waveform_features(
             dtype={"LOG_ID": str}
         ).to_dict("records")
 
-    grouped = df_waveform_aligned.groupby(
-        "LOG_ID", sort=False
-    )
+    grouped = df_waveform_aligned.groupby("LOG_ID", sort=False)
 
     pending = [
         log_id for log_id in grouped.groups
@@ -1003,13 +998,8 @@ def extract_waveform_features(
         if not df.empty:
 
             temp_path = PARQUET_M_WAVE_FEATURES + ".tmp"
-
             df.to_parquet(temp_path, index=False)
-
-            os.replace(
-                temp_path,
-                PARQUET_M_WAVE_FEATURES
-            )
+            os.replace(temp_path, PARQUET_M_WAVE_FEATURES)
 
         pd.DataFrame(
             errors,
@@ -1053,11 +1043,7 @@ def extract_waveform_features(
     df_features = pd.DataFrame(results)
 
     if not df_features.empty:
-
-        df_features.to_csv(
-            CSV_MOVER_WAVE_FEATURES,
-            index=False
-        )
+        df_features.to_csv(CSV_MOVER_WAVE_FEATURES, index=False)
 
     print("\nWaveform feature extraction completed.")
     print(f"Successful procedures: {len(df_features):,}")

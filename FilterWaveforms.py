@@ -196,37 +196,47 @@ def butter_lowpass(highcut, fs, order=4):
     return butter(order, high, analog=False, btype='low', output='sos')
 
 
-def compute_sliding_window_mask(values, fs, window_sec, threshold_func=None, overlap:float = 0.5):
-    """Evaluates a generic boolean threshold function over overlapping sliding windows."""
+def compute_sliding_window_mask(values, fs, window_sec, threshold_func=None, overlap=0.5):
+
     mask = np.ones(len(values), dtype=bool)
     window_samples = int(window_sec * fs)
-    
-    # Calculate step size based on the overlap fraction (e.g., 0.5 overlap = 50% step)
-    # The max(1, ...) safeguard prevents an infinite loop if overlap is 1.0
+
+    # Reject signals shorter than the required SQA window
+    if len(values) < window_samples:
+        return np.zeros(len(values), dtype=bool)
+
     step_samples = max(1, int(window_samples * (1.0 - overlap)))
-    
+
+    def is_valid(window):
+
+        if len(window) == 0:
+            return False
+
+        if not np.isfinite(window).all():
+            return False
+
+        if np.ptp(window) == 0:
+            return False
+
+        return (
+            threshold_func(window)
+            if threshold_func is not None
+            else True
+        )
+
     for start_idx in range(0, len(values) - window_samples + 1, step_samples):
+
         end_idx = start_idx + window_samples
-        window = values[start_idx:end_idx]
-        
-        # --- GLOBAL SQA SAFEGUARD ---
-        # 1. Immediately reject if window is empty or contains ANY NaN
-        # 2. Immediately reject if window is flatlined (std == 0)
-        if len(window) == 0 or np.isnan(window).any() or np.std(window) == 0:
+
+        if not is_valid(values[start_idx:end_idx]):
             mask[start_idx:end_idx] = False
-            continue
-            
-        if not threshold_func(window):
-            mask[start_idx:end_idx] = False
-            
-    # Handle the tail end of the signal
+
+    # Apply identical validation to the final window
     tail_start = len(values) - window_samples
-    if tail_start > 0:
-        tail_window = values[tail_start:]
-        if len(tail_window) == window_samples and not np.isnan(tail_window).any() and np.std(tail_window) > 0:
-            if not threshold_func(tail_window):
-                mask[tail_start:] = False
-            
+
+    if not is_valid(values[tail_start:]):
+        mask[tail_start:] = False
+
     return mask
 
 
@@ -283,10 +293,15 @@ def process_abp(wave_seq, verbose=False):
     abp_deriv = np.gradient(raw_sig, 1.0/fs)
     
     # Flush and extreme noise detection 
-    flush_high = raw_sig > 300
-    deriv_high = np.abs(abp_deriv) > 40000  # 40000 mmHg/s = 40 mmHg/ms
-    
-    mask[flush_high | deriv_high] = False
+    invalid_pressure = (
+        ~np.isfinite(raw_sig)
+        | (raw_sig < 10)
+        | (raw_sig > 300)
+    )
+
+    deriv_high = np.abs(abp_deriv) > 40000
+
+    mask[invalid_pressure | deriv_high] = False
     
     # Sustained flush plateaus (> 200 mmHg for > 0.5s)
     dwell_samples = int(0.5 * fs)

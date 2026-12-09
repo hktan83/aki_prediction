@@ -67,16 +67,13 @@ CSV_M_CODING = os.path.join(TABULAR_DATA_DIR_M, "patient_coding.csv")
 CSV_M_VISIT = os.path.join(TABULAR_DATA_DIR_M, "patient_visit.csv")
 CSV_M_PROCEDURE_EVENTS = os.path.join(TABULAR_DATA_DIR_M, "patient_procedure events.csv")
 CSV_M_POP_COMPLICATIONS = os.path.join(TABULAR_DATA_DIR_M, "patient_post_op_complications.csv")
-
 CSV_M_LAB_AVAI = os.path.join(CACHE_PATH, "mover_lab_avai.csv")
-CSV_M_HEMO_INVENTORY = os.path.join(CACHE_PATH, "mover_hemo_inventory.csv")
-
 
 YAML_M_COMORBIDITIES = os.path.join(BASE_DIR,'caleb','aki','yaml','comorbidities.yaml')
 YAML_M_SURGERY = os.path.join(BASE_DIR,'caleb','aki','yaml','surgery.yaml')
 YAML_M_MEDICATIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','medications.yaml')
 
-# MOVER source dirs/files
+# MOVER exported dirs/files
 PARQUET_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.parquet")
 PARQUET_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.parquet")
 PARQUET_M_SURGERY = os.path.join(CACHE_PATH, "mover_surgery.parquet")
@@ -88,11 +85,12 @@ PARQUET_M_HEMO_DUP = os.path.join(CACHE_PATH, "mover_hemo_dup.parquet") # dedupl
 PARQUET_M_HEMO_PARSED = os.path.join(CACHE_PATH, "mover_hemo_parsed.parquet") # Validated numerical measurements
 PARQUET_M_HEMO_ALIGNED = os.path.join(CACHE_PATH, "mover_hemo_aligned.parquet")
 PARQUET_M_HEMO_COUNTS = os.path.join(CACHE_PATH, "mover_hemo_counts.parquet")
+PARQUET_M_HEMO_NUM_FEATURES = os.path.join(CACHE_PATH, "mover_hemo_num_features.parquet")
+PARQUET_M_HEMO_FEATURES = os.path.join(CACHE_PATH, "mover_hemo_features.parquet")
 PARQUET_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.parquet")
 PARQUET_M_WAVEFORM_ALIGNED_TS = os.path.join(CACHE_PATH, "mover_waveform_aligned_ts.parquet")
 PARQUET_M_WAVEFORM_RAW = os.path.join(CACHE_PATH, "mover_waveform_raw.parquet")
 PARQUET_M_WAVE_FEATURES = os.path.join(CACHE_PATH, "mover_wave_features.parquet")
-
 
 CSV_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.csv")
 CSV_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.csv")
@@ -103,9 +101,11 @@ CSV_M_HEMO_INVENTORY = os.path.join(CACHE_PATH, "mover_hemo_inventory.csv")
 CSV_M_HEMO_VALIDATION = os.path.join(CACHE_PATH, "mover_hemo_validation.csv") # Measurement validation summary
 CSV_M_HEMO_AVAI = os.path.join(CACHE_PATH, "mover_hemo_availability.csv")
 CSV_M_HEMO_INTERVALS = os.path.join(CACHE_PATH, "mover_hemo_intervals.csv") # Sampling interval analysis
+CSV_M_HEMO_NUM_FEATURES = os.path.join(CACHE_PATH, "mover_hemo_num_features.csv")
 CSV_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.csv")
 CSV_M_WAVEFORM_ERRORS = os.path.join(CACHE_PATH, "mover_waveform_errors.csv")
 CSV_M_WAVE_FEATURE_ERRORS = os.path.join(CACHE_PATH, "mover_wave_feature_errors.csv")
+CSV_M_HEMO_SUMMARY = os.path.join(CACHE_PATH, "mover_hemo_summary.csv")
 
 
 # YAML files

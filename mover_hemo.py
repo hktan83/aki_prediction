@@ -1638,6 +1638,7 @@ def align_hemo(
 
     return df_hemo_avai, df_hemo_counts
 
+
 def analyse_hemo_intervals():
 
     columns = [
@@ -1697,3 +1698,614 @@ def analyse_hemo_intervals():
     )
 
     return summary
+
+
+###############################################################################
+# Numerical haemodynamic feature extraction
+###############################################################################
+
+def compute_hemo_numerical_features(df_procedure):
+
+    features = {}
+
+    surgery_start = df_procedure["IN_OR_DTTM"].iloc[0]
+    surgery_end = df_procedure["OUT_OR_DTTM"].iloc[0]
+
+    surgery_minutes = (
+        surgery_end - surgery_start
+    ).total_seconds() / 60
+
+    if surgery_minutes <= 0:
+        raise ValueError("Invalid OR duration")
+
+    ################################
+    ## Resample to 1-minute intervals
+    ################################
+
+    df = df_procedure[
+        ["RECORDED_TIME", "feature", "value"]
+    ].copy()
+
+    df = df.drop_duplicates()
+
+    df["minute"] = np.floor(
+        (
+            df["RECORDED_TIME"] - surgery_start
+        ).dt.total_seconds() / 60
+    ).astype(int)
+
+    n_minutes = int(np.ceil(surgery_minutes))
+
+    df = df[
+        df["minute"].between(0, n_minutes - 1)
+    ]
+
+    df_1min = (
+        df.groupby(["minute", "feature"])["value"]
+        .mean()
+        .unstack("feature")
+        .reindex(range(n_minutes))
+    )
+
+    # Duration represented by each minute bin
+    weights = np.minimum(
+        1.0,
+        surgery_minutes - np.arange(n_minutes)
+    )
+
+    ################################
+    ## Initialise numerical predictors
+    ################################
+
+    feature_names = [
+        "MAP_min_num",
+        "MAP_p5_num",
+        "MAP_CV_num",
+
+        "tachy_dur_num",
+        "brady_dur_num",
+        "TWA_tachy_num",
+        "TWA_brady_num",
+
+        "HR_mean_num",
+        "HR_min_num",
+        "HR_max_num",
+        "HR_CV_num",
+
+        "SpO2_min_num",
+        "SpO2_mean_num",
+        "SpO2_under_90_dur_num",
+        "AUT_SpO2_90_num"
+    ]
+
+    for thr in [65, 55]:
+
+        feature_names.extend([
+            f"AUT_{thr}_num",
+            f"TWA_{thr}_num",
+            f"hypo_dur_{thr}_num",
+            f"hypo_fraction_{thr}_num",
+            f"num_hypo_events_{thr}_num",
+            f"len_hypo_event_avg_{thr}_num"
+        ])
+
+    features = dict.fromkeys(feature_names, np.nan)
+
+    ################################
+    ## Numerical measurement coverage
+    ################################
+
+    for signal in ["MAP", "HR", "SpO2"]:
+
+        if signal in df_1min.columns:
+
+            valid = np.isfinite(
+                df_1min[signal].to_numpy(dtype=float)
+            )
+
+            observed_minutes = weights[valid].sum()
+
+        else:
+
+            observed_minutes = 0.0
+
+        features[f"{signal}_observed_mins_num"] = (
+            observed_minutes
+        )
+
+        features[f"{signal}_coverage_pct_num"] = (
+            observed_minutes / surgery_minutes * 100
+        )
+
+    ################################
+    ## MAP predictors (15)
+    ################################
+
+    if "MAP" in df_1min.columns:
+
+        map_sig = df_1min["MAP"].to_numpy(dtype=float)
+
+        valid = np.isfinite(map_sig)
+        map_clean = map_sig[valid]
+
+        if len(map_clean) > 0:
+
+            features["MAP_min_num"] = np.min(map_clean)
+
+            features["MAP_p5_num"] = np.percentile(
+                map_clean, 5
+            )
+
+            if len(map_clean) >= 2:
+
+                features["MAP_CV_num"] = (
+                    np.std(map_clean) / np.mean(map_clean)
+                )
+
+            for thr in [65, 55]:
+
+                hypo_mask = valid & (map_sig < thr)
+
+                aut = np.sum(
+                    (thr - map_sig[hypo_mask])
+                    * weights[hypo_mask]
+                )
+
+                hypo_dur = weights[hypo_mask].sum()
+
+                features[f"AUT_{thr}_num"] = aut
+
+                features[f"TWA_{thr}_num"] = (
+                    aut / surgery_minutes
+                )
+
+                features[f"hypo_dur_{thr}_num"] = (
+                    hypo_dur
+                )
+
+                features[f"hypo_fraction_{thr}_num"] = (
+                    hypo_dur / surgery_minutes * 100
+                )
+
+                ################################
+                ## Contiguous hypotensive events
+                ################################
+
+                edges = np.diff(
+                    np.r_[False, hypo_mask, False]
+                    .astype(int)
+                )
+
+                starts = np.where(edges == 1)[0]
+                ends = np.where(edges == -1)[0]
+
+                durations = [
+                    weights[start:end].sum()
+                    for start, end in zip(starts, ends)
+                ]
+
+                valid_events = [
+                    duration for duration in durations
+                    if duration >= 1.0
+                ]
+
+                features[f"num_hypo_events_{thr}_num"] = (
+                    len(valid_events)
+                )
+
+                features[f"len_hypo_event_avg_{thr}_num"] = (
+                    np.mean(valid_events)
+                    if valid_events else 0.0
+                )
+
+    ################################
+    ## Heart rate predictors (8)
+    ################################
+
+    if "HR" in df_1min.columns:
+
+        hr = df_1min["HR"].to_numpy(dtype=float)
+
+        valid = np.isfinite(hr)
+        hr_clean = hr[valid]
+
+        if len(hr_clean) > 0:
+
+            tachy_mask = valid & (hr > 100)
+            brady_mask = valid & (hr < 50)
+
+            tachy_dur = weights[tachy_mask].sum()
+            brady_dur = weights[brady_mask].sum()
+
+            features["tachy_dur_num"] = tachy_dur
+            features["brady_dur_num"] = brady_dur
+
+            features["TWA_tachy_num"] = (
+                tachy_dur / surgery_minutes
+            )
+
+            features["TWA_brady_num"] = (
+                brady_dur / surgery_minutes
+            )
+
+            features["HR_mean_num"] = np.mean(hr_clean)
+            features["HR_min_num"] = np.min(hr_clean)
+            features["HR_max_num"] = np.max(hr_clean)
+
+            if len(hr_clean) >= 2:
+
+                features["HR_CV_num"] = (
+                    np.std(hr_clean) / np.mean(hr_clean)
+                )
+
+    ################################
+    ## Oxygen saturation predictors (4)
+    ################################
+
+    if "SpO2" in df_1min.columns:
+
+        spo2 = df_1min["SpO2"].to_numpy(dtype=float)
+
+        valid = np.isfinite(spo2)
+        spo2_clean = spo2[valid]
+
+        if len(spo2_clean) > 0:
+
+            hypoxemia_mask = valid & (spo2 < 90)
+
+            features["SpO2_min_num"] = np.min(
+                spo2_clean
+            )
+
+            features["SpO2_mean_num"] = np.mean(
+                spo2_clean
+            )
+
+            features["SpO2_under_90_dur_num"] = (
+                weights[hypoxemia_mask].sum()
+            )
+
+            features["AUT_SpO2_90_num"] = np.sum(
+                (90 - spo2[hypoxemia_mask])
+                * weights[hypoxemia_mask]
+            )
+
+    ################################
+    ## SBP, DBP and Pulse rate predictors
+    ################################
+
+    for signal in ["SBP", "DBP", "PULSE_RATE"]:
+
+        for stat in ["mean", "min", "max", "CV"]:
+            features[f"{signal}_{stat}_num"] = np.nan
+
+        features[f"{signal}_observed_mins_num"] = 0.0
+        features[f"{signal}_coverage_pct_num"] = 0.0
+
+        if signal not in df_1min.columns:
+            continue
+
+        values = df_1min[signal].to_numpy(dtype=float)
+
+        valid = np.isfinite(values)
+        clean = values[valid]
+
+        if len(clean) == 0:
+            continue
+
+        mean_value = np.mean(clean)
+
+        features[f"{signal}_mean_num"] = mean_value
+        features[f"{signal}_min_num"] = np.min(clean)
+        features[f"{signal}_max_num"] = np.max(clean)
+
+        if len(clean) >= 2 and mean_value != 0:
+            features[f"{signal}_CV_num"] = (
+                np.std(clean) / mean_value
+            )
+
+        observed_minutes = weights[valid].sum()
+
+        features[f"{signal}_observed_mins_num"] = (
+            observed_minutes
+        )
+
+        features[f"{signal}_coverage_pct_num"] = (
+            observed_minutes / surgery_minutes * 100
+        )
+
+    return features
+
+
+def extract_hemo_numerical_features(force=False):
+
+    ################################
+    ## Reuse existing feature cache
+    ################################
+
+    if os.path.exists(PARQUET_M_HEMO_NUM_FEATURES) and not force:
+
+        print("\nLoading cached numerical predictors...")
+
+        return pd.read_parquet(PARQUET_M_HEMO_NUM_FEATURES)
+
+    ################################
+    ## Load aligned measurements
+    ################################
+
+    print("\nLoading intraoperative haemodynamics...")
+
+    df = pd.read_parquet(
+        PARQUET_M_HEMO_ALIGNED,
+        columns=[
+            "MRN",
+            "LOG_ID",
+            "RECORDED_TIME",
+            "feature",
+            "value",
+            "IN_OR_DTTM",
+            "OUT_OR_DTTM"
+        ],
+        filters=[
+            ("phase", "==", "intraop")
+        ]
+    )
+
+    print(f"Loaded measurements: {len(df):,}")
+
+    print("\nAvailable feature names:")
+    print(df["feature"].value_counts())
+
+    ################################
+    ## Select numerical variables
+    ################################
+
+    # Standardise feature names
+    df["feature"] = (
+        df["feature"].str.strip().str.upper()
+    )
+
+    df["feature"] = df["feature"].replace({
+        "SPO2": "SpO2"
+    })
+
+    df = df[
+        df["feature"].isin([
+            "MAP", "HR", "SpO2",
+            "SBP", "DBP", "PULSE_RATE"
+        ])
+    ].copy()
+
+    if df.empty:
+
+        raise ValueError(
+            "No matching numerical measurements found."
+        )
+
+    print(f"\nSelected measurements: {len(df):,}")
+    print(f"Patients: {df['MRN'].nunique():,}")
+    print(f"Procedures: {df['LOG_ID'].nunique():,}")
+
+    ################################
+    ## Extract procedure-level features
+    ################################
+
+    results = []
+
+    grouped = df.groupby(
+        ["MRN", "LOG_ID"],
+        sort=False
+    )
+
+    for (mrn, log_id), group in tqdm(
+        grouped,
+        total=grouped.ngroups,
+        desc="Extracting numerical haemodynamic features",
+        unit="procedure",
+        dynamic_ncols=True
+    ):
+
+        features = compute_hemo_numerical_features(group)
+
+        results.append({
+            "MRN": mrn,
+            "LOG_ID": log_id,
+            **features
+        })
+
+    df_features = pd.DataFrame(results)
+    assert df_features.shape[1] == 53, (
+        f"Expected 53 columns, "
+        f"but obtained {df_features.shape[1]}"
+    )
+
+    ################################
+    ## Export feature dataset
+    ################################
+
+    assert not df_features.duplicated(
+        ["MRN", "LOG_ID"]
+    ).any(), "Duplicate surgical identifiers."
+
+    temp_path = PARQUET_M_HEMO_NUM_FEATURES + ".tmp"
+
+    df_features.to_parquet(temp_path, index=False)
+
+    os.replace(
+        temp_path,
+        PARQUET_M_HEMO_NUM_FEATURES
+    )
+
+    ################################
+    ## Feature availability
+    ################################
+
+    print("\nNumerical feature extraction completed.")
+
+    print(f"Patients: {df_features['MRN'].nunique():,}")
+    print(f"Procedures: {len(df_features):,}")
+    print(f"Columns: {df_features.shape[1]}")
+
+    print("\nNumerical feature availability (%):")
+
+    print(
+        df_features.notna()
+        .mean()
+        .mul(100)
+        .round(2)
+        .to_string()
+    )
+
+    print(f"\nParquet: {PARQUET_M_HEMO_NUM_FEATURES}")
+    print(f"CSV: {CSV_M_HEMO_NUM_FEATURES}")
+
+    return df_features
+
+
+###############################################################################
+# Consolidate waveform and numerical haemodynamic predictors
+###############################################################################
+
+def consolidate_hemo_features(df_cohort):
+
+    ################################
+    ## Load existing feature caches
+    ################################
+
+    df_wave = pd.read_parquet(PARQUET_M_WAVE_FEATURES)
+    df_num = pd.read_parquet(PARQUET_M_HEMO_NUM_FEATURES)
+
+    ################################
+    ## Prepare surgical identifiers
+    ################################
+
+    cohort = (
+        df_cohort[["MRN", "LOG_ID"]]
+        .drop_duplicates()
+        .copy()
+    )
+
+    assert cohort["LOG_ID"].is_unique, (
+        "Duplicate LOG_ID in cohort"
+    )
+
+    assert df_wave["LOG_ID"].is_unique, (
+        "Duplicate waveform LOG_ID"
+    )
+
+    ################################
+    ## Remove unavailable PI predictors
+    ################################
+
+    df_wave = df_wave.drop(
+        columns=[
+            "PI_mean",
+            "PI_min",
+            "PI_CV"
+        ],
+        errors="ignore"
+    )
+
+    ################################
+    ## Consolidate predictors
+    ################################
+
+    df_features = cohort.merge(
+        df_num,
+        on=["MRN", "LOG_ID"],
+        how="left",
+        validate="one_to_one"
+    )
+
+    df_features = df_features.merge(
+        df_wave,
+        on="LOG_ID",
+        how="left",
+        validate="one_to_one"
+    )
+
+    assert len(df_features) == len(cohort), (
+        "Cohort size mismatch"
+    )
+
+    ################################
+    ## Export consolidated features
+    ################################
+
+    temp_path = PARQUET_M_HEMO_FEATURES + ".tmp"
+
+    df_features.to_parquet(
+        temp_path,
+        index=False
+    )
+
+    os.replace(
+        temp_path,
+        PARQUET_M_HEMO_FEATURES
+    )
+
+    ################################
+    ## Summary
+    ################################
+
+    print("\nHaemodynamic feature consolidation completed.")
+
+    print(f"Patients: {df_features['MRN'].nunique():,}")
+    print(f"Procedures: {len(df_features):,}")
+    print(f"Columns: {df_features.shape[1]}")
+
+    print("\nCombined feature availability (%):")
+
+    print(
+        df_features.notna()
+        .mean()
+        .mul(100)
+        .round(2)
+        .to_string()
+    )
+
+    print(f"\nParquet: {PARQUET_M_HEMO_FEATURES}")
+
+    return df_features
+
+
+
+def summarise_hemo_features():
+
+    df = pd.read_parquet(PARQUET_M_HEMO_FEATURES)
+
+    # Exclude identifiers
+    df_numeric = df.drop(
+        columns=["MRN", "LOG_ID"]
+    ).select_dtypes(include="number")
+
+    df_summary = pd.DataFrame({
+        "N": df_numeric.count(),
+        "Missing rate (%)": df_numeric.isna().mean() * 100,
+        "Median": df_numeric.median(),
+        "P25": df_numeric.quantile(0.25),
+        "P75": df_numeric.quantile(0.75)
+    })
+
+    df_summary["Median (P25, P75)"] = df_summary.apply(
+        lambda row: (
+            f"{row['Median']:.3f} "
+            f"({row['P25']:.3f}, {row['P75']:.3f})"
+        ) if row["N"] > 0 else "NA",
+        axis=1
+    )
+
+    df_summary = df_summary[
+        ["N", "Missing rate (%)", "Median (P25, P75)"]
+    ]
+
+    df_summary["Missing rate (%)"] = (
+        df_summary["Missing rate (%)"].round(2)
+    )
+
+    df_summary.index.name = "Variable"
+
+    print("\nHaemodynamic feature summary:")
+    print(df_summary.to_string())
+
+    return df_summary
