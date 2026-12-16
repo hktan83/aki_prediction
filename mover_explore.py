@@ -39,7 +39,7 @@ RUN_MEDICATIONS = False
 RUN_LABORATORY = False
 RUN_HEMO = False
 RUN_WAVEFORM_EXPLORE = False
-RUN_WAVEFORM = True
+RUN_WAVEFORM = False
 RUN_HEMO_NUM_FEATURES = False
 RUN_HEMO_CONSOLIDATION = False
 RUN_HEMO_SUMMARY = False
@@ -1577,6 +1577,32 @@ if RUN_HEMO_SUMMARY:
 
     df_hemo_summary = summarise_hemo_features()
     df_hemo_summary.to_csv(CSV_M_HEMO_SUMMARY)
+
+
+df_waveform_aligned = pd.read_parquet(
+    PARQUET_M_WAVEFORM_ALIGNED_TS
+)
+
+selected_ids = [
+    "5d10455fa2f30feb",
+    "33604777b94a49f4",
+    "729126afa36eb32e",
+    "823dc73c705f084d",
+    "2f0090c47da34608"
+]
+
+for log_id in selected_ids:
+
+    plot_raw_waveform_samples(
+        df_waveform_aligned,
+        log_id,
+        n_files=3,
+        duration_sec=30
+    )
+
+
+
+
 
 ###################################################
 ##      Compile cohort characteristics           ##

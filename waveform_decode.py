@@ -598,7 +598,7 @@ def compute_waveform_features(filtered, surgery_minutes):
             pd.Series(values)
             .rolling(window=window, min_periods=window)
             .mean()
-            .to_numpy()
+            .to_numpy(copy=True)
         )
         # Final physiological MAP safeguard
         map_sig[
@@ -1050,6 +1050,505 @@ def extract_waveform_features(
     print(f"Failed attempts: {len(errors):,}")
 
     return df_features
+
+
+
+def plot_abp_diagnostics(df_waveform_aligned, log_id):
+
+    import matplotlib.pyplot as plt
+
+    output_dir = os.path.join(
+        CACHE_PATH, "waveform_diagnostics", log_id
+    )
+    os.makedirs(output_dir, exist_ok=True)
+
+    df_proc = (
+        df_waveform_aligned[
+            df_waveform_aligned["LOG_ID"] == log_id
+        ]
+        .drop_duplicates("filename")
+        .sort_values("waveform_start")
+    )
+
+    if df_proc.empty:
+        print(f"No waveform files for {log_id}")
+        return
+
+    surgery_start = df_proc["IN_OR_DTTM"].iloc[0]
+    surgery_end = df_proc["OUT_OR_DTTM"].iloc[0]
+
+    # Decode original MOVER ABP recordings
+    segments = []
+
+    for row in tqdm(
+        df_proc.itertuples(index=False),
+        total=len(df_proc),
+        desc=f"Decoding ABP: {log_id}"
+    ):
+        for seg in decode_waveform_file(row.filepath):
+
+            if seg["channel"] in ["INVP1", "GE_ART"]:
+                segments.append(seg)
+
+    df_segments = pd.DataFrame(segments)
+
+    if df_segments.empty:
+        print("No ABP channel found.")
+        return
+
+    df_segments["timestamp"] = pd.to_datetime(
+        df_segments["timestamp"],
+        utc=True,
+        errors="coerce"
+    )
+
+    reconstructed = reconstruct_waveforms(df_segments)
+
+    filtered = filter_waveforms(
+        reconstructed,
+        surgery_start,
+        surgery_end
+    )
+
+    blocks = [
+        (channel, block)
+        for channel, channel_blocks in filtered.items()
+        for block in channel_blocks
+    ]
+
+    if not blocks:
+        print("No ABP blocks reached the filtering stage.")
+        return
+
+    def save_plot(fig, name):
+
+        fig.tight_layout()
+
+        path = os.path.join(
+            output_dir,
+            f"{log_id}_{name}.png"
+        )
+
+        fig.savefig(path, dpi=300, bbox_inches="tight")
+        plt.close(fig)
+
+        print(f"Exported: {path}")
+
+    def get_map(block):
+
+        fs = block["sample_rate_hz"]
+        clean = block["values_filtered"]
+
+        window = int(2 * fs)
+
+        map_sig = (
+            pd.Series(clean)
+            .rolling(window, min_periods=window)
+            .mean()
+            .to_numpy(copy=True)
+        )
+
+        map_sig[
+            ~np.isfinite(map_sig)
+            | (map_sig < 20)
+            | (map_sig > 200)
+        ] = np.nan
+
+        return map_sig
+
+    def title(channel, block):
+
+        return (
+            f"MOVER | LOG_ID: {log_id}\n"
+            f"{channel} | {block['sample_rate_hz']} Hz | "
+            f"{block['timestamp']}"
+        )
+
+    ################################
+    # 01. ABP waveform and MAP
+    ################################
+
+    channel, block = max(
+        blocks,
+        key=lambda x: np.isfinite(
+            x[1]["values_filtered"]
+        ).sum()
+    )
+
+    fs = block["sample_rate_hz"]
+    raw = block["values_raw"]
+    clean = block["values_filtered"]
+    map_sig = get_map(block)
+
+    valid_idx = np.flatnonzero(np.isfinite(map_sig))
+
+    if len(valid_idx):
+
+        start = max(0, valid_idx[0] - int(2 * fs))
+        end = min(len(raw), start + int(20 * fs))
+
+        t = np.arange(start, end) / fs
+
+        fig, ax = plt.subplots(figsize=(13, 5))
+
+        ax.plot(
+            t, raw[start:end],
+            color="grey", alpha=0.6,
+            label="Original calibrated ABP"
+        )
+
+        ax.plot(
+            t, clean[start:end],
+            color="steelblue",
+            label="Filtered ABP"
+        )
+
+        ax.plot(
+            t, map_sig[start:end],
+            color="darkorange", linewidth=2,
+            label="MAP (2-second moving average)"
+        )
+
+        ax.set_title(title(channel, block))
+        ax.set_xlabel("Time from block start (seconds)")
+        ax.set_ylabel("Pressure (mmHg)")
+        ax.legend()
+        ax.grid(alpha=0.2)
+
+        save_plot(fig, "01_ABP_MAP")
+
+    ################################
+    # 02–03. Hypotension assessment
+    ################################
+
+    for thr, name in [
+        (65, "02_Hypotension_65"),
+        (55, "03_Hypotension_55")
+    ]:
+
+        # Select block with the greatest observed
+        # hypotension burden below this threshold
+        best = None
+        best_aut = 0
+
+        for ch, b in blocks:
+
+            m = get_map(b)
+            rate = b["sample_rate_hz"]
+
+            below = np.isfinite(m) & (m < thr)
+
+            aut = np.sum(thr - m[below]) / (rate * 60)
+
+            if aut > best_aut:
+                best_aut = aut
+                best = (ch, b, m)
+
+        if best is None:
+            print(f"No observed MAP below {thr} mmHg")
+            continue
+
+        ch, b, m = best
+        rate = b["sample_rate_hz"]
+
+        t = np.arange(len(m)) / rate / 60
+
+        below = np.isfinite(m) & (m < thr)
+
+        duration = below.sum() / rate / 60
+
+        fig, ax = plt.subplots(figsize=(13, 5))
+
+        ax.plot(t, m, color="steelblue", label="MAP")
+
+        ax.axhline(
+            thr, color="firebrick",
+            linestyle="--",
+            label=f"Threshold: {thr} mmHg"
+        )
+
+        ax.fill_between(
+            t, m, thr,
+            where=below,
+            color="salmon",
+            alpha=0.5,
+            label="Hypotension burden"
+        )
+
+        ax.set_title(
+            title(ch, b)
+            + f"\nObserved duration: {duration:.2f} min"
+            + f" | AUT: {best_aut:.2f} mmHg·min"
+        )
+
+        ax.set_xlabel("Time from block start (minutes)")
+        ax.set_ylabel("MAP (mmHg)")
+        ax.legend()
+        ax.grid(alpha=0.2)
+
+        save_plot(fig, name)
+
+    ################################
+    # 04. Waveform rejection
+    ################################
+
+    candidates = [
+        (ch, b) for ch, b in blocks
+        if np.any(~np.isfinite(b["values_filtered"]))
+    ]
+
+    if candidates:
+
+        ch, b = max(
+            candidates,
+            key=lambda x: np.sum(
+                ~np.isfinite(x[1]["values_filtered"])
+            )
+        )
+
+        rate = b["sample_rate_hz"]
+        raw = b["values_raw"]
+        clean = b["values_filtered"]
+
+        rejected = (
+            np.isfinite(raw) & ~np.isfinite(clean)
+        )
+        invalid = ~np.isfinite(raw)
+
+        excluded = rejected | invalid
+
+        idx = np.flatnonzero(excluded)[0]
+
+        start = max(0, idx - int(10 * rate))
+        end = min(len(raw), start + int(30 * rate))
+
+        t = np.arange(start, end) / rate
+
+        fig, axes = plt.subplots(
+            2, 1, figsize=(13, 7),
+            sharex=True, sharey=True
+        )
+
+        axes[0].plot(
+            t, raw[start:end],
+            color="steelblue"
+        )
+        axes[0].set_title("Before channel filtering and SQA")
+
+        axes[1].plot(
+            t, clean[start:end],
+            color="seagreen"
+        )
+        axes[1].set_title("After channel filtering and SQA")
+
+        for ax in axes:
+
+            ax.fill_between(
+                t, 0, 1,
+                where=rejected[start:end],
+                transform=ax.get_xaxis_transform(),
+                color="red", alpha=0.18,
+                label="Excluded during processing"
+            )
+
+            ax.fill_between(
+                t, 0, 1,
+                where=invalid[start:end],
+                transform=ax.get_xaxis_transform(),
+                color="grey", alpha=0.25,
+                label="Previously masked samples"
+            )
+
+            ax.set_ylabel("ABP (mmHg)")
+            ax.grid(alpha=0.2)
+            ax.legend(loc="upper right")
+
+        axes[1].set_xlabel(
+            "Time from block start (seconds)"
+        )
+
+        fig.suptitle(title(ch, b))
+
+        save_plot(fig, "04_SQA_Rejection")
+
+    print(f"\nDiagnostic plots saved to:\n{output_dir}")
+
+
+
+def plot_raw_waveform_samples(
+    df_waveform_aligned,
+    log_id,
+    n_files=3,
+    duration_sec=30
+):
+
+    import matplotlib.pyplot as plt
+
+    output_dir = os.path.join(
+        CACHE_PATH,
+        "waveform_diagnostics",
+        "raw",
+        log_id
+    )
+
+    os.makedirs(output_dir, exist_ok=True)
+
+    df_proc = (
+        df_waveform_aligned[
+            df_waveform_aligned["LOG_ID"] == log_id
+        ]
+        .drop_duplicates("filename")
+        .sort_values("waveform_start")
+    )
+
+    if df_proc.empty:
+        print(f"No waveform files for {log_id}")
+        return
+
+    # Select recordings distributed throughout the procedure
+    indices = np.linspace(
+        0,
+        len(df_proc) - 1,
+        min(n_files, len(df_proc)),
+        dtype=int
+    )
+
+    selected = df_proc.iloc[indices]
+
+    channels = {
+        "GE_ART": "ABP",
+        "INVP1": "ABP",
+        "GE_ECG": "ECG",
+        "ECG1": "ECG",
+        "PLETH": "PPG"
+    }
+
+    for file_idx, row in enumerate(
+        selected.itertuples(index=False), start=1
+    ):
+
+        segments = decode_waveform_file(row.filepath)
+
+        for channel, signal in channels.items():
+
+            channel_segments = [
+                seg for seg in segments
+                if seg["channel"] == channel
+            ]
+
+            if not channel_segments:
+                continue
+
+            # Select a fragment from the middle of the file
+            midpoint = len(channel_segments) // 2
+
+            first = channel_segments[midpoint]
+
+            fs = first["sample_rate_hz"]
+
+            if fs <= 0:
+                continue
+
+            timestamp = pd.to_datetime(
+                first["timestamp"], utc=True
+            )
+
+            end_time = timestamp + pd.Timedelta(
+                seconds=duration_sec
+            )
+
+            fig, axes = plt.subplots(
+                2, 1,
+                figsize=(15, 7),
+                sharex=True
+            )
+
+            for seg in channel_segments[midpoint:]:
+
+                ts = pd.to_datetime(
+                    seg["timestamp"], utc=True
+                )
+
+                if pd.isna(ts) or ts >= end_time:
+                    continue
+
+                rate = seg["sample_rate_hz"]
+
+                if rate <= 0:
+                    continue
+
+                raw = np.asarray(
+                    seg["raw_values"],
+                    dtype=np.float64
+                )
+
+                calibrated = (
+                    raw * seg["gain_corrected"]
+                    + seg["offset"]
+                )
+
+                elapsed = (
+                    ts - timestamp
+                ).total_seconds()
+
+                t = elapsed + np.arange(len(raw)) / rate
+
+                mask = (t >= 0) & (t < duration_sec)
+
+                # Plot fragments separately to preserve gaps
+                axes[0].plot(
+                    t[mask], raw[mask],
+                    color="grey",
+                    linewidth=0.8
+                )
+
+                axes[1].plot(
+                    t[mask], calibrated[mask],
+                    color="steelblue",
+                    linewidth=0.8
+                )
+
+            axes[0].set_title("Original digital samples")
+            axes[0].set_ylabel("Digital value")
+
+            axes[1].set_title(
+                "Calibrated waveform before filtering and SQA"
+            )
+
+            axes[1].set_ylabel(
+                "Pressure (mmHg)"
+                if signal == "ABP"
+                else "Calibrated amplitude"
+            )
+
+            axes[1].set_xlabel("Time (seconds)")
+
+            for ax in axes:
+                ax.grid(alpha=0.2)
+                ax.set_xlim(0, duration_sec)
+
+            fig.suptitle(
+                f"MOVER | LOG_ID: {log_id}\n"
+                f"{signal} | {channel} | {fs} Hz\n"
+                f"{timestamp}"
+            )
+
+            fig.tight_layout()
+
+            path = os.path.join(
+                output_dir,
+                f"{log_id}_{channel}_sample_{file_idx:02d}.png"
+            )
+
+            fig.savefig(
+                path,
+                dpi=300,
+                bbox_inches="tight"
+            )
+
+            plt.close(fig)
+
+            print(f"Exported: {path}")
 
 
 # Original file contents:

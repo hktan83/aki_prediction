@@ -1,3 +1,38 @@
+# ============================================================
+# ABP Signal Quality Assessment (jSQI)
+# ============================================================
+#
+# Primary scientific reference:
+# Sun JX, Reisner AT, Mark RG.
+# A Signal Abnormality Index for Arterial Blood Pressure Waveforms.
+# Computers in Cardiology. 2006;33:13-16.
+#
+# https://www.cinc.org/archives/2006/pdf/0013.pdf
+#
+# Original MATLAB implementation (PhysioNet):
+# jSQI v3.0, updated 10 February 2006.
+#
+# https://physionet.org/content/cardiac-output/1.0.0/
+#
+# Reference implementations:
+#   wabp.m       - Arterial pulse onset detection
+#   abpfeature.m - Beat feature extraction
+#   jSQI.m       - Beat-based signal quality assessment
+#
+# Python adaptation for MOVER:
+#   - Native waveform sampling frequencies
+#   - Pulse onset detection at 125 Hz
+#   - Nine jSQI rejection criteria
+#   - Isolated good beat rejection
+#   - Preservation of missing waveform intervals
+#
+# Validation:
+#   mover_waveform_validation.py
+#
+# ============================================================
+
+
+
 """
 Advanced Channel-Specific Filtering and Signal Quality Assessment (SQA)
 Implements morphological filtering, detrending, artifact masking, and multi-metric SQI 

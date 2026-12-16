@@ -23,9 +23,10 @@ PROJECT_DIR = os.path.join(BASE_DIR, 'caleb', 'aki', 'Model', 'PredictComplicati
 CACHE_PATH = os.path.join(BASE_DIR, 'caleb', 'aki', 'cache') # for loading creatinine lab data MOVER 
 
 MEASUREMENTS_DIR_M = os.path.join(DATA_FOLDER_MOVER, "flowsheets_cleaned")
-MEASUREMENTS_MEMBERS_M = [os.path.join(MEASUREMENTS_DIR_M, f'flowsheet_part{i}.csv.gz') for i in range(1, 20)]
+MEASUREMENTS_MEMBERS_M = [os.path.join(MEASUREMENTS_DIR_M, f'flowsheet_part{i}.csv.gz') for i in range(1, 20)] #
 # File in waveform dirs: "c2/c25bbbf056a6bfe0CB-2019-09-30-02-00-00-000Z.xml.gz",
 #   which represents "{subdir}/{PAT_ID}{2 characters for something else}-{date}..."
+# Waveform is available for the entire duration of the surgical procedure
 WAVEFORM_DIRS_M = [
     os.path.join(DATA_FOLDER_MOVER, "epic_wave_1_v2", "UCI_deidentified_part1_EPIC_07_22", "Waveforms"),
     os.path.join(DATA_FOLDER_MOVER, "epic_wave_2_v2", "UCI_deidentified_part2_EPIC_08_10", "Waveforms"),
