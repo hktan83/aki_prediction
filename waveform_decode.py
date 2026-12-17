@@ -18,6 +18,166 @@ from FilterWaveforms import (
     process_ecg,
     process_ppg
 )
+
+
+#--------------------------------------------------------
+# Timestamp standardisation
+#--------------------------------------------------------
+
+def standardise_mover_timestamp(values, source="UTC"):
+
+    """
+    Standardise MOVER timestamps to timezone-naive
+    Pacific local datetime64[ns].
+
+    Parameters
+    ----------
+    values:
+        Series containing original timestamps.
+
+    source:
+        UTC     : Original XML or filename timestamps.
+        Pacific : Existing MOVER local timestamps.
+    """
+
+    if source == "UTC":
+        timestamps = pd.to_datetime(
+            values,
+            format="ISO8601",
+            utc=True,
+            errors="raise"
+        )
+
+        timestamps = (
+            timestamps
+            .dt.tz_convert(TIMEZONE_M)
+            .dt.tz_localize(None)
+        )
+
+    elif source == "Pacific":
+        timestamps = pd.to_datetime(values, errors="raise")
+
+        if timestamps.dt.tz is not None:
+
+            timestamps = (
+                timestamps
+                .dt.tz_convert(TIMEZONE_M)
+                .dt.tz_localize(None)
+            )
+
+    else:
+
+        raise ValueError(
+            f"Unsupported timestamp source: {source}"
+        )
+
+    return timestamps.astype(DATETIME_DTYPE)
+
+
+def parse_mover_filename_timestamp(filenames):
+
+    """
+    Extract original UTC timestamps from MOVER
+    waveform archive filenames.
+    """
+
+    timestamp_strings = filenames.str.extract(
+        r"(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-\d{3}Z)"
+    )[0]
+
+    timestamps = pd.to_datetime(
+        timestamp_strings,
+        format="%Y-%m-%d-%H-%M-%S-%fZ",
+        utc=True,
+        errors="raise"
+    )
+
+    if timestamps.isna().any():
+
+        raise ValueError(
+            "Missing waveform filename timestamps"
+        )
+
+    return timestamps
+
+
+#--------------------------------------------------------
+# Surgical timestamp validation
+#--------------------------------------------------------
+def standardise_surgical_timestamps(surgery_start, surgery_end):
+
+    boundaries = standardise_mover_timestamp(
+        pd.Series([
+            surgery_start,
+            surgery_end
+        ]),
+        source="Pacific"
+    )
+
+    in_or, out_or = boundaries
+
+    if pd.isna(in_or) or pd.isna(out_or):
+        raise ValueError("Missing_surgical_timestamp")
+
+    ################################
+    # Detect ambiguous timestamps
+    ################################
+
+    daylight = boundaries.dt.tz_localize(
+        TIMEZONE_M,
+        ambiguous=True,
+        nonexistent="NaT"
+    )
+
+    standard = boundaries.dt.tz_localize(
+        TIMEZONE_M,
+        ambiguous=False,
+        nonexistent="NaT"
+    )
+
+    if daylight.isna().any():
+        raise ValueError("Nonexistent_surgical_timestamp")
+
+    if (daylight != standard).any():
+        raise ValueError("Ambiguous_surgical_timestamp")
+
+    ################################
+    # Preserve UTC for chronological
+    # integrity and elapsed duration
+    ################################
+
+    in_or_utc, out_or_utc = (
+        daylight.dt.tz_convert("UTC")
+    )
+
+    duration_sec = (
+        out_or_utc - in_or_utc
+    ).total_seconds()
+
+    if duration_sec <= 0:
+        raise ValueError("Invalid_surgical_duration")
+
+    local_duration_sec = (
+        out_or - in_or
+    ).total_seconds()
+
+    return {
+        "IN_OR_DTTM": in_or,
+        "OUT_OR_DTTM": out_or,
+        "IN_OR_UTC": in_or_utc,
+        "OUT_OR_UTC": out_or_utc,
+        "surgery_sec": duration_sec,
+        "surgery_minutes": duration_sec / 60,
+        "crosses_DST": not np.isclose(
+            local_duration_sec,
+            duration_sec,
+            rtol=0,
+            atol=1e-6
+        )
+    }
+
+
+
 #--------------------------------------------------------
 def set_bit(v, index, x):
     """
@@ -238,6 +398,53 @@ def decode_waveform_file(xml_filename):
                 "raw_values": raw_values
             })
 
+    ################################
+    # Timestamp standardisation
+    ################################
+
+    if waveform_segments:
+
+        original_timestamps = pd.Series(
+            [
+                segment["timestamp"]
+                for segment in waveform_segments
+            ]
+        )
+
+        timestamps_utc = pd.to_datetime(
+            original_timestamps,
+            format="ISO8601",
+            utc=True,
+            errors="raise"
+        )
+
+        if timestamps_utc.isna().any():
+
+            raise ValueError(
+                "Invalid_XML_timestamp"
+            )
+
+        timestamps_local = (
+            standardise_mover_timestamp(
+                timestamps_utc,
+                source="UTC"
+            )
+        )
+
+        for segment, local, utc in zip(
+            waveform_segments,
+            timestamps_local,
+            timestamps_utc
+        ):
+
+            segment["timestamp_original"] = (
+                segment["timestamp"]
+            )
+
+            segment["timestamp_local"] = local
+
+            segment["timestamp_utc"] = utc
+
     return waveform_segments
 
 
@@ -406,16 +613,19 @@ def filter_waveforms(reconstructed, surgery_start, surgery_end):
 
     filtered = {}
 
+    surgical_timestamps = (
+        standardise_surgical_timestamps(
+            surgery_start,
+            surgery_end
+        )
+    )
+
     surgery_start = (
-        pd.Timestamp(surgery_start)
-        .tz_localize("America/Los_Angeles")
-        .tz_convert("UTC")
+        surgical_timestamps["IN_OR_UTC"]
     )
 
     surgery_end = (
-        pd.Timestamp(surgery_end)
-        .tz_localize("America/Los_Angeles")
-        .tz_convert("UTC")
+        surgical_timestamps["OUT_OR_UTC"]
     )
 
     processors = {
@@ -823,13 +1033,18 @@ def process_waveform_procedure(df_procedure):
         .sort_values("waveform_start")
     )
 
-    surgery_start = df_procedure["IN_OR_DTTM"].iloc[0]
-    surgery_end = df_procedure["OUT_OR_DTTM"].iloc[0]
+    surgical_timestamps = (
+        standardise_surgical_timestamps(
+            df_procedure["IN_OR_DTTM"].iloc[0],
+            df_procedure["OUT_OR_DTTM"].iloc[0]
+        )
+    )
 
-    surgery_minutes = (surgery_end - surgery_start).total_seconds() / 60
+    surgery_start = surgical_timestamps["IN_OR_DTTM"]
 
-    if surgery_minutes <= 0:
-        raise ValueError("Invalid surgery duration")
+    surgery_end = surgical_timestamps["OUT_OR_DTTM"]
+
+    surgery_minutes = surgical_timestamps["surgery_minutes"]
 
     ################################
     ## Decode waveform files

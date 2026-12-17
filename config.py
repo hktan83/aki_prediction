@@ -6,6 +6,12 @@ sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 OP_THRESHOLD = 0.90 # Threshold for selecting patients with at least 90% of clean data
 OUTPUT_FOLDERNAME = os.path.join(os.path.expanduser('~'), "DataSet")
 
+
+# Timestamp standardisation
+TIMEZONE_M = "America/Los_Angeles"
+DATETIME_DTYPE = "datetime64[ns]"
+
+
 # Pipeline Control Variables
 TARGET_COL = 'postop_aki'
 DATASET = 'HPHC'             # Options: ['KARO', 'MOVER', 'HPHC']
@@ -75,6 +81,7 @@ YAML_M_SURGERY = os.path.join(BASE_DIR,'caleb','aki','yaml','surgery.yaml')
 YAML_M_MEDICATIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','medications.yaml')
 
 # MOVER exported dirs/files
+WAVEFORM_VALIDATION_DIR_M = os.path.join(CACHE_PATH, "waveform_validation")
 PARQUET_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.parquet")
 PARQUET_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.parquet")
 PARQUET_M_SURGERY = os.path.join(CACHE_PATH, "mover_surgery.parquet")
@@ -107,6 +114,7 @@ CSV_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.csv")
 CSV_M_WAVEFORM_ERRORS = os.path.join(CACHE_PATH, "mover_waveform_errors.csv")
 CSV_M_WAVE_FEATURE_ERRORS = os.path.join(CACHE_PATH, "mover_wave_feature_errors.csv")
 CSV_M_HEMO_SUMMARY = os.path.join(CACHE_PATH, "mover_hemo_summary.csv")
+CSV_M_ART_CHANNEL_SELECTION = os.path.join(WAVEFORM_VALIDATION_DIR_M, "ART_channel_selection","ART_channel_selection.csv")
 
 
 # YAML files
