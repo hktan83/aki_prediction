@@ -12,6 +12,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
 from tqdm import tqdm
 
 from config import *
@@ -2957,6 +2962,1034 @@ def verify_timestamp_update():
 
 
 
+def investigate_ge_art_without_autocorrelation():
+
+    ################################
+    # 1. Prepare comparison cohort
+    ################################
+
+    output_dir = (
+        BASE / "GE_ART_autocorrelation_comparison"
+    )
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    audit_path = (
+        BASE
+        / "GE_ART_rejection_audit"
+        / "failed100_passed20_seed42"
+        / "GE_ART_procedure_audit.csv"
+    )
+
+    cohort = pd.read_csv(
+        audit_path,
+        dtype={"LOG_ID": str}
+    )
+
+    cohort = cohort.loc[cohort["audit_status"] == "Completed"].copy()
+
+    # Temporary: test only one LOG_ID
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+
+    grouped = df.groupby("LOG_ID")
+
+    registry = pd.read_csv(
+        REGISTRY,
+        dtype={"LOG_ID": str}
+    ).set_index("LOG_ID")
+
+    results = []
+    rejection_records = []
+    errors = []
+
+    examples = {}
+
+    ################################
+    # 2. Assess both configurations
+    ################################
+
+    for procedure in tqdm(
+        cohort.itertuples(index=False),
+        total=len(cohort),
+        desc="Autocorrelation comparison",
+        unit="procedure"
+    ):
+
+        log_id = procedure.LOG_ID
+        group = procedure.group
+
+        try:
+
+            df_files = grouped.get_group(log_id)
+
+            boundaries = standardise_surgical_timestamps(
+                df_files["IN_OR_DTTM"].iloc[0],
+                df_files["OUT_OR_DTTM"].iloc[0]
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+
+            surgery_sec = boundaries["surgery_sec"]
+
+            ################################
+            # Decode only once
+            ################################
+
+            segments = load_art_segments_for_screening(df_files)
+
+            segments = segments.loc[segments["channel"] == "GE_ART"].copy()
+
+            ################################
+            # Configuration A
+            # Existing autocorrelation threshold
+            ################################
+
+            df_baseline, _, _ = extract_ge_art_map_intervals(
+                segments,
+                in_or,
+                out_or,
+                max_gap_sec=0.0,
+                use_autocorrelation=True
+            )
+
+            ################################
+            # Configuration B
+            # Disable autocorrelation only
+            ################################
+
+            df_experimental, _, _ = (
+                extract_ge_art_map_intervals(
+                    segments,
+                    in_or,
+                    out_or,
+                    max_gap_sec=0.0,
+                    use_autocorrelation=False
+                )
+            )
+
+            baseline_sec = float(
+                df_baseline["duration_sec"].sum()
+            )
+
+            experimental_sec = float(
+                df_experimental["duration_sec"].sum()
+            )
+
+            registry_sec = float(
+                registry.loc[
+                    log_id,
+                    "GE_ART_observed_sec"
+                ]
+            )
+
+            ################################
+            # 3. Investigate previously rejected
+            #    low autocorrelation fragments
+            ################################
+
+            low_autocorrelation = 0
+
+            recovered_fragments = 0
+
+            q9_assessed = 0
+            q9_rejected = 0
+
+            for seg in segments.itertuples(
+                index=False
+            ):
+
+                raw = np.asarray(
+                    seg.raw_values,
+                    dtype=float
+                )
+
+                fs = float(seg.sample_rate_hz)
+
+                if not np.isfinite(fs) or fs <= 0:
+                    continue
+
+                start = (
+                    seg.timestamp - in_or
+                ).total_seconds()
+
+                end = start + len(raw) / fs
+
+                if start < 0 or end > surgery_sec:
+                    continue
+
+                if end <= start:
+                    continue
+
+                quality_a = assess_ge_art_fragment(
+                    raw,
+                    fs,
+                    seg.gain_corrected,
+                    seg.offset,
+                    use_autocorrelation=True
+                )
+
+                if (
+                    quality_a["rejection_reason"]
+                    != "Low_autocorrelation"
+                ):
+                    continue
+
+                low_autocorrelation += 1
+
+                quality_b = assess_ge_art_fragment(
+                    raw,
+                    fs,
+                    seg.gain_corrected,
+                    seg.offset,
+                    use_autocorrelation=False
+                )
+
+                ################################
+                # Assess Q9 noise detection
+                ################################
+
+                if quality_b["Q9"] is not None:
+
+                    q9_assessed += 1
+
+                    if quality_b["Q9"]:
+
+                        q9_rejected += 1
+
+                accepted = (
+                    quality_b["status"] != "Rejected"
+                    and np.isfinite(quality_b["MAP"])
+                )
+
+                reason = (
+                    "Accepted"
+                    if accepted
+                    else (
+                        quality_b["rejection_reason"]
+                        or "Nonfinite_MAP"
+                    )
+                )
+
+                rejection_records.append({
+
+                    "LOG_ID": log_id,
+                    "group": group,
+                    "reason": reason,
+                    "duration_sec": len(raw) / fs
+
+                })
+
+                if not accepted:
+                    continue
+
+                recovered_fragments += 1
+
+                ################################
+                # Store newly accepted examples
+                ################################
+
+                if group not in examples:
+                    examples[group] = []
+
+                if (
+                    len(examples[group]) < 10
+                    and log_id not in {
+                        e["LOG_ID"]
+                        for e in examples[group]
+                    }
+                ):
+
+                    pressure = (
+                        raw * seg.gain_corrected
+                        + seg.offset
+                    )
+
+                    lag1 = np.corrcoef(
+                        raw[:-1],
+                        raw[1:]
+                    )[0, 1]
+
+                    lag2 = np.corrcoef(
+                        raw[:-2],
+                        raw[2:]
+                    )[0, 1]
+
+                    examples[group].append({
+
+                        "LOG_ID": log_id,
+                        "timestamp": seg.timestamp,
+                        "pressure": pressure.copy(),
+                        "fs": fs,
+                        "lag1": lag1,
+                        "lag2": lag2,
+                        "MAP": quality_b["MAP"],
+                        "MAP_method":
+                            quality_b["MAP_method"],
+                        "Q9": quality_b["Q9"]
+
+                    })
+
+            ################################
+            # 4. Procedure level comparison
+            ################################
+
+            results.append({
+
+                "LOG_ID": log_id,
+                "group": group,
+
+                "surgery_sec": surgery_sec,
+
+                "registry_observed_sec":
+                    registry_sec,
+
+                "baseline_observed_sec":
+                    baseline_sec,
+
+                "experimental_observed_sec":
+                    experimental_sec,
+
+                "additional_observed_sec":
+                    experimental_sec - baseline_sec,
+
+                "baseline_coverage_pct":
+                    100 * baseline_sec / surgery_sec,
+
+                "experimental_coverage_pct":
+                    100 * experimental_sec / surgery_sec,
+
+                "coverage_gain_pp":
+                    100 * (
+                        experimental_sec - baseline_sec
+                    ) / surgery_sec,
+
+                "baseline_pass":
+                    baseline_sec > 0,
+
+                "experimental_pass":
+                    experimental_sec > 0,
+
+                "recovered_LOG_ID":
+                    baseline_sec == 0
+                    and experimental_sec > 0,
+
+                "registry_match":
+                    np.isclose(
+                        registry_sec,
+                        baseline_sec,
+                        rtol=0,
+                        atol=1e-6
+                    ),
+
+                "low_autocorrelation_fragments":
+                    low_autocorrelation,
+
+                "recovered_fragments":
+                    recovered_fragments,
+
+                "Q9_assessed":
+                    q9_assessed,
+
+                "Q9_rejected":
+                    q9_rejected
+
+            })
+
+        except Exception as e:
+
+            errors.append({
+                "LOG_ID": log_id,
+                "error": str(e)
+            })
+
+    ################################
+    # 5. Summarise MAP recovery
+    ################################
+
+    comparison = pd.DataFrame(results)
+
+    if comparison.empty:
+
+        print("No completed procedures.")
+        print(pd.DataFrame(errors))
+        return
+
+    summary = comparison.groupby(
+        "group"
+    ).agg(
+
+        completed_LOG_IDs=(
+            "LOG_ID", "nunique"
+        ),
+
+        baseline_pass=(
+            "baseline_pass", "sum"
+        ),
+
+        experimental_pass=(
+            "experimental_pass", "sum"
+        ),
+
+        recovered_LOG_IDs=(
+            "recovered_LOG_ID", "sum"
+        ),
+
+        baseline_observed_sec=(
+            "baseline_observed_sec", "sum"
+        ),
+
+        experimental_observed_sec=(
+            "experimental_observed_sec", "sum"
+        ),
+
+        additional_observed_sec=(
+            "additional_observed_sec", "sum"
+        ),
+
+        median_coverage_gain_pp=(
+            "coverage_gain_pp", "median"
+        ),
+
+        low_autocorrelation_fragments=(
+            "low_autocorrelation_fragments", "sum"
+        ),
+
+        recovered_fragments=(
+            "recovered_fragments", "sum"
+        ),
+
+        Q9_assessed=(
+            "Q9_assessed", "sum"
+        ),
+
+        Q9_rejected=(
+            "Q9_rejected", "sum"
+        ),
+
+        registry_matches=(
+            "registry_match", "sum"
+        )
+
+    ).reset_index()
+
+    summary["Q9_rejection_pct"] = (
+
+        100 * summary["Q9_rejected"]
+
+        / summary["Q9_assessed"].replace(0, np.nan)
+    )
+
+    summary["fragment_recovery_pct"] = (
+
+        100 * summary["recovered_fragments"]
+
+        / summary[
+            "low_autocorrelation_fragments"
+        ].replace(0, np.nan)
+    )
+
+    print("\nAutocorrelation comparison:")
+
+    print(
+        summary.round(4).to_string(index=False)
+    )
+
+    ################################
+    # 6. Rejection reasons after disabling
+    #    autocorrelation
+    ################################
+
+    rejection_df = pd.DataFrame(rejection_records)
+
+    if not rejection_df.empty:
+
+        # Exclude partially processed procedures
+        rejection_df = rejection_df.loc[
+            rejection_df["LOG_ID"].isin(
+                comparison["LOG_ID"]
+            )
+        ]
+
+        rejection_summary = rejection_df.groupby(
+            ["group", "reason"]
+        ).agg(
+
+            fragments=("LOG_ID", "size"),
+
+            LOG_IDs=("LOG_ID", "nunique"),
+
+            duration_sec=("duration_sec", "sum")
+
+        ).reset_index()
+
+        rejection_summary["percentage"] = (
+
+            100 * rejection_summary["fragments"]
+
+            / rejection_summary.groupby("group")[
+                "fragments"
+            ].transform("sum")
+        )
+
+    else:
+
+        rejection_summary = pd.DataFrame()
+
+    print(
+        "\nOutcome of previously rejected "
+        "low autocorrelation fragments:"
+    )
+
+    print(
+        rejection_summary.round(4)
+        .to_string(index=False)
+    )
+
+    ################################
+    # 7. Plot newly accepted waveforms
+    ################################
+
+    for group, samples in examples.items():
+
+        samples = [
+            e for e in samples
+            if e["LOG_ID"] in set(comparison["LOG_ID"])
+        ]
+
+        if not samples:
+            continue
+
+        fig, axes = plt.subplots(
+            len(samples),
+            1,
+            figsize=(12, 3 * len(samples)),
+            squeeze=False
+        )
+
+        for ax, example in zip(
+            axes[:, 0],
+            samples
+        ):
+
+            pressure = example["pressure"]
+
+            time = (
+                np.arange(len(pressure))
+                / example["fs"]
+            )
+
+            ax.plot(
+                time,
+                pressure,
+                linewidth=0.9
+            )
+
+            ax.axhline(
+                example["MAP"],
+                linestyle="--",
+                label=f"MAP={example['MAP']:.2f}"
+            )
+
+            ax.set_title(
+
+                f"{example['LOG_ID']} | "
+
+                f"lag1={example['lag1']:.3f} | "
+
+                f"lag2={example['lag2']:.3f} | "
+
+                f"Q9={example['Q9']} | "
+
+                f"{example['MAP_method']}"
+            )
+
+            ax.set_xlabel("Seconds")
+            ax.set_ylabel("Pressure (mmHg)")
+
+            ax.legend()
+            ax.grid(alpha=0.3)
+
+        fig.tight_layout()
+
+        fig.savefig(
+            output_dir
+            / f"{group}_recovered_waveforms.png",
+            dpi=150
+        )
+
+        plt.close(fig)
+
+    ################################
+    # 8. Export diagnostic summaries
+    ################################
+
+    print(f"\nErrors: {len(errors)}")
+
+    if errors:
+
+        print(
+            pd.DataFrame(errors).to_string(index=False)
+        )
+
+    print(f"\nOutput: {output_dir}")
+
+    return comparison, summary, rejection_summary
+
+
+def investigate_ge_art_pressure_plausibility():
+
+    ################################
+    # 1. Prepare cohort
+    ################################
+
+    output_dir = BASE / "GE_ART_pressure_plausibility"
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    cohort = pd.read_csv(
+        BASE
+        / "GE_ART_rejection_audit"
+        / "failed100_passed20_seed42"
+        / "GE_ART_procedure_audit.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    cohort = cohort.loc[
+        cohort["audit_status"] == "Completed"
+    ].copy()
+
+    df = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+
+    grouped = df.groupby("LOG_ID")
+
+    records = []
+    combinations = []
+    distributions = []
+    errors = []
+
+    criteria = [
+        "Mean_pressure_below_30",
+        "Mean_pressure_above_200",
+        "Pressure_range_below_10",
+        "Pressure_range_above_200",
+        "Minimum_pressure_below_0",
+        "Maximum_pressure_above_300"
+    ]
+
+    ################################
+    # 2. Investigate each LOG_ID
+    ################################
+
+    for procedure in tqdm(
+        cohort.itertuples(index=False),
+        total=len(cohort),
+        desc="Pressure plausibility audit",
+        unit="procedure"
+    ):
+
+        log_id = procedure.LOG_ID
+        group = procedure.group
+
+        try:
+
+            df_files = grouped.get_group(log_id)
+
+            boundaries = standardise_surgical_timestamps(
+                df_files["IN_OR_DTTM"].iloc[0],
+                df_files["OUT_OR_DTTM"].iloc[0]
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+
+            segments = load_art_segments_for_screening(
+                df_files
+            )
+
+            segments = segments.loc[
+                segments["channel"] == "GE_ART"
+            ]
+
+            counts = Counter()
+            exclusive = Counter()
+            patterns = Counter()
+
+            pressure_records = []
+
+            ################################
+            # 3. Identify pressure failures
+            ################################
+
+            for seg in segments.itertuples(index=False):
+
+                raw = np.asarray(
+                    seg.raw_values,
+                    dtype=float
+                )
+
+                fs = float(seg.sample_rate_hz)
+
+                if not np.isfinite(fs) or fs <= 0:
+                    continue
+
+                start = seg.timestamp
+
+                end = start + pd.Timedelta(
+                    seconds=len(raw) / fs
+                )
+
+                if start < in_or or end > out_or:
+                    continue
+
+                if end <= start:
+                    continue
+
+                quality = assess_ge_art_fragment(
+                    raw,
+                    fs,
+                    seg.gain_corrected,
+                    seg.offset,
+                    use_autocorrelation=False
+                )
+
+                if (
+                    quality["rejection_reason"]
+                    != "Pressure_plausibility"
+                ):
+                    continue
+
+                ################################
+                # 4. Calculate pressure statistics
+                ################################
+
+                pressure = (
+                    raw * seg.gain_corrected
+                    + seg.offset
+                )
+
+                mean_pressure = np.mean(pressure)
+
+                p5, p95 = np.percentile(
+                    pressure,
+                    [5, 95]
+                )
+
+                pulse_range = p95 - p5
+
+                min_pressure = np.min(pressure)
+                max_pressure = np.max(pressure)
+
+                ################################
+                # 5. Separate rejection criteria
+                ################################
+
+                failures = {
+
+                    "Mean_pressure_below_30":
+                        mean_pressure < 30,
+
+                    "Mean_pressure_above_200":
+                        mean_pressure > 200,
+
+                    "Pressure_range_below_10":
+                        pulse_range < 10,
+
+                    "Pressure_range_above_200":
+                        pulse_range > 200,
+
+                    "Minimum_pressure_below_0":
+                        min_pressure < 0,
+
+                    "Maximum_pressure_above_300":
+                        max_pressure > 300
+                }
+
+                failed = [
+                    name
+                    for name, flag in failures.items()
+                    if flag
+                ]
+
+                if not failed:
+
+                    raise ValueError(
+                        "Pressure rejection mismatch"
+                    )
+
+                counts["total"] += 1
+
+                for name in failed:
+                    counts[name] += 1
+
+                # Failed only one particular criterion
+                if len(failed) == 1:
+                    exclusive[failed[0]] += 1
+
+                # Identify overlapping failures
+                combination = " + ".join(failed)
+
+                patterns[combination] += 1
+
+                pressure_records.append({
+
+                    "mean_pressure": mean_pressure,
+                    "pressure_range": pulse_range,
+                    "min_pressure": min_pressure,
+                    "max_pressure": max_pressure,
+                    "p5": p5,
+                    "p95": p95
+
+                })
+
+            ################################
+            # 6. Procedure level results
+            ################################
+
+            for criterion in criteria:
+
+                records.append({
+
+                    "LOG_ID": log_id,
+                    "group": group,
+
+                    "criterion": criterion,
+
+                    "total_rejected_fragments":
+                        counts["total"],
+
+                    "failed_fragments":
+                        counts[criterion],
+
+                    "exclusive_failures":
+                        exclusive[criterion]
+
+                })
+
+            for combination, count in patterns.items():
+
+                combinations.append({
+
+                    "LOG_ID": log_id,
+                    "group": group,
+                    "combination": combination,
+                    "fragments": count
+
+                })
+
+            if pressure_records:
+
+                pressure_df = pd.DataFrame(
+                    pressure_records
+                )
+
+                for column in pressure_df.columns:
+
+                    values = pressure_df[column]
+
+                    distributions.append({
+
+                        "LOG_ID": log_id,
+                        "group": group,
+                        "parameter": column,
+
+                        "fragments": len(values),
+
+                        "min": values.min(),
+                        "p5": values.quantile(0.05),
+                        "p25": values.quantile(0.25),
+                        "median": values.median(),
+                        "p75": values.quantile(0.75),
+                        "p95": values.quantile(0.95),
+                        "max": values.max()
+
+                    })
+
+        except Exception as e:
+
+            errors.append({
+
+                "LOG_ID": log_id,
+                "error": str(e)
+
+            })
+
+            tqdm.write(f"Error {log_id}: {e}")
+
+    ################################
+    # 7. Summarise individual failures
+    ################################
+
+    details = pd.DataFrame(records)
+
+    if details.empty:
+
+        print("No completed procedures.")
+        print(pd.DataFrame(errors))
+        return
+
+    summary = details.groupby(
+        ["group", "criterion"]
+    ).agg(
+
+        total_rejected_fragments=(
+            "total_rejected_fragments", "sum"
+        ),
+
+        failed_fragments=(
+            "failed_fragments", "sum"
+        ),
+
+        exclusive_failures=(
+            "exclusive_failures", "sum"
+        ),
+
+        LOG_IDs_affected=(
+            "failed_fragments",
+            lambda x: (x > 0).sum()
+        )
+
+    ).reset_index()
+
+    summary["failure_pct"] = (
+
+        100 * summary["failed_fragments"]
+
+        / summary["total_rejected_fragments"]
+            .replace(0, np.nan)
+
+    )
+
+    summary["exclusive_failure_pct"] = (
+
+        100 * summary["exclusive_failures"]
+
+        / summary["total_rejected_fragments"]
+            .replace(0, np.nan)
+
+    )
+
+    print("\nIndividual pressure plausibility failures:")
+
+    print(
+        summary.round(4).to_string(index=False)
+    )
+
+    ################################
+    # 8. Summarise overlapping failures
+    ################################
+
+    combination_df = pd.DataFrame(combinations)
+
+    if not combination_df.empty:
+
+        combination_summary = combination_df.groupby(
+            ["group", "combination"]
+        ).agg(
+
+            fragments=("fragments", "sum"),
+
+            LOG_IDs=("LOG_ID", "nunique")
+
+        ).reset_index()
+
+        combination_summary["percentage"] = (
+
+            100 * combination_summary["fragments"]
+
+            / combination_summary.groupby("group")[
+                "fragments"
+            ].transform("sum")
+
+        )
+
+        combination_summary = (
+            combination_summary.sort_values(
+                ["group", "fragments"],
+                ascending=[True, False]
+            )
+        )
+
+    else:
+
+        combination_summary = pd.DataFrame()
+
+    print("\nOverlapping rejection conditions:")
+
+    print(
+        combination_summary.round(4)
+        .to_string(index=False)
+    )
+
+    ################################
+    # 9. Summarise pressure distributions
+    ################################
+
+    distribution_df = pd.DataFrame(distributions)
+
+    if not distribution_df.empty:
+
+        print("\nPressure distribution across LOG_IDs:")
+
+        print(
+            distribution_df.groupby(
+                ["group", "parameter"]
+            )["median"]
+            .describe()
+            .round(3)
+            .to_string()
+        )
+
+    ################################
+    # 10. Export diagnostic results
+    ################################
+
+    atomic_csv(
+        details,
+        output_dir / "pressure_failure_details.csv"
+    )
+
+    atomic_csv(
+        summary,
+        output_dir / "pressure_failure_summary.csv"
+    )
+
+    atomic_csv(
+        combination_summary,
+        output_dir / "pressure_failure_combinations.csv"
+    )
+
+    atomic_csv(
+        distribution_df,
+        output_dir / "pressure_distributions.csv"
+    )
+
+    print(f"\nErrors: {len(errors)}")
+
+    if errors:
+
+        print(
+            pd.DataFrame(errors).to_string(index=False)
+        )
+
+    print(f"\nOutput: {output_dir}")
+
+    return summary, combination_summary
+
+
 ################################
 # Main
 ################################
@@ -2975,9 +4008,11 @@ if __name__ == "__main__":
             "daylight_saving",
             "procedure_timestamp",
             "dst_audit",
-            "verify_timestamp"
+            "verify_timestamp",
+            "without_autocorrelation",
+            "pressure_plausibility"
         ],
-        default="verify_timestamp"
+        default="pressure_plausibility"
     )
 
     parser.add_argument(
@@ -3033,3 +4068,9 @@ if __name__ == "__main__":
 
     elif args.test == "verify_timestamp":
         verify_timestamp_update()
+
+    elif args.test == "without_autocorrelation":
+        investigate_ge_art_without_autocorrelation()
+
+    elif args.test == "pressure_plausibility":
+        investigate_ge_art_pressure_plausibility()

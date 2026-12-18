@@ -8861,7 +8861,8 @@ def extract_ge_art_map_intervals(
     df,
     in_or,
     out_or,
-    max_gap_sec=1.0
+    max_gap_sec=1.0,
+    use_autocorrelation=False
 ):
 
     ################################
@@ -8941,7 +8942,8 @@ def extract_ge_art_map_intervals(
             raw=raw,
             fs=fs,
             gain=row.gain_corrected,
-            offset=row.offset
+            offset=row.offset,
+            use_autocorrelation=use_autocorrelation
         )
 
         if quality["status"] == "Rejected":
@@ -9573,7 +9575,8 @@ def assess_ge_art_fragment(
     raw,
     fs,
     gain,
-    offset
+    offset,
+    use_autocorrelation=False
 ):
 
     from scipy.signal import find_peaks
@@ -9642,15 +9645,17 @@ def assess_ge_art_fragment(
         result["rejection_reason"] = "Flatline"
         return result
 
-    lag1 = np.corrcoef(
-        raw[:-1],
-        raw[1:]
-    )[0, 1]
+    ################################
+    # Optional autocorrelation screening
+    ################################
+    if use_autocorrelation:
 
-    if not np.isfinite(lag1) or lag1 < 0.80:
+        lag1 = np.corrcoef(raw[:-1], raw[1:])[0, 1]
 
-        result["rejection_reason"] = "Low_autocorrelation"
-        return result
+        if not np.isfinite(lag1) or lag1 < 0.80:
+            result["rejection_reason"] = ("Low_autocorrelation")
+
+            return result
 
     ################################
     # 2. Preliminary pressure screening
@@ -9658,10 +9663,7 @@ def assess_ge_art_fragment(
 
     fragment_map = np.mean(pressure)
 
-    pulse_range = (
-        np.percentile(pressure, 95)
-        - np.percentile(pressure, 5)
-    )
+    pulse_range = (np.percentile(pressure, 95) - np.percentile(pressure, 5))
 
     if not (
         30 <= fragment_map <= 200
@@ -9702,7 +9704,6 @@ def assess_ge_art_fragment(
     ):
 
         period = (b - a) / fs
-
         peaks_inside = systolic_peaks[
             (systolic_peaks > a)
             & (systolic_peaks < b)
@@ -9718,13 +9719,8 @@ def assess_ge_art_fragment(
 
         sbp = np.max(cycle)
         dbp = np.min(cycle)
-
         pp = sbp - dbp
-
-        cycle_map = np.mean(
-            pressure[a:b]
-        )
-
+        cycle_map = np.mean(pressure[a:b])
         hr = 60 / period
 
         ################################
@@ -10714,7 +10710,8 @@ def load_art_segments_for_screening(df_files):
 def screen_invp1_coverage(
     df_segments,
     in_or,
-    out_or
+    out_or,
+    return_intervals=False
 ):
 
     ################################
@@ -10727,7 +10724,7 @@ def screen_invp1_coverage(
     )
 
     if not blocks:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 2. Restrict to surgical period
@@ -10742,7 +10739,7 @@ def screen_invp1_coverage(
     )
 
     if not blocks:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 3. Check finite samples
@@ -10756,7 +10753,7 @@ def screen_invp1_coverage(
     )
 
     if finite_samples == 0:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 4. Extract candidate beats
@@ -10782,7 +10779,7 @@ def screen_invp1_coverage(
             beat_tables.append(beats)
 
     if not beat_tables:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     df_beats = pd.concat(
         beat_tables,
@@ -10798,7 +10795,7 @@ def screen_invp1_coverage(
     )
 
     if df_quality.empty:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 6. Retain accepted beats
@@ -10850,7 +10847,7 @@ def screen_invp1_coverage(
     )
 
     if not processed:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 8. Consolidate valid INVP1 MAP
@@ -10863,7 +10860,7 @@ def screen_invp1_coverage(
     )
 
     if df_map.empty:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 9. Convert to nonoverlapping
@@ -10875,7 +10872,7 @@ def screen_invp1_coverage(
     )
 
     if intervals.empty:
-        return 0.0
+        return pd.DataFrame() if return_intervals else 0.0
 
     ################################
     # 10. Calculate observed duration
@@ -10922,6 +10919,24 @@ def screen_invp1_coverage(
         raise ValueError(
             "INVP1 coverage exceeds surgical duration"
         )
+
+    if return_intervals:
+
+        intervals = intervals.copy()
+
+        intervals["start_sec"] = starts
+        intervals["end_sec"] = ends
+
+        intervals["duration_sec"] = (
+            intervals["end_sec"]
+            - intervals["start_sec"]
+        )
+
+        intervals = intervals.loc[
+            intervals["duration_sec"] > 0
+        ].reset_index(drop=True)
+
+        return intervals
 
     return float(observed_sec)
 
