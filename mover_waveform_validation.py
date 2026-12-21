@@ -40,8 +40,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 def load_waveform_segments(log_id):
 
-    df_aligned = pd.read_parquet(
-        PARQUET_M_WAVEFORM_ALIGNED_TS
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS
     )
 
     df_proc = (
@@ -1155,6 +1154,153 @@ def reconstruct_waveform_blocks(df, channel):
         )
 
     return blocks
+
+
+def reconstruct_invp1_timestamp_blocks(
+    df,
+    channel="INVP1"
+):
+
+    blocks = []
+
+    selected = df.loc[
+        df["channel"].eq(channel)
+    ]
+
+    for (filename, fs), group in selected.groupby(
+        ["filename", "sample_rate_hz"],
+        sort=False
+    ):
+
+        fs = float(fs)
+
+        if not np.isfinite(fs) or fs <= 0:
+            continue
+
+        block_start = None
+        parts = []
+        size = 0
+
+        ################################
+        # Save current contiguous block
+        ################################
+
+        def flush():
+
+            if not parts:
+                return
+
+            signal = np.full(
+                size,
+                np.nan
+            )
+
+            for index, values in parts:
+
+                target = signal[
+                    index:index + len(values)
+                ]
+
+                # Retain existing finite samples.
+                # Recover observed samples where
+                # overlapping earlier samples are missing.
+
+                use = (
+                    ~np.isfinite(target)
+                    & np.isfinite(values)
+                )
+
+                target[use] = values[use]
+
+            blocks.append({
+
+                "channel": channel,
+                "timestamp": block_start,
+                "filename": filename,
+                "fs": fs,
+                "signal": signal,
+                "duration_sec": len(signal) / fs
+
+            })
+
+        ################################
+        # Timestamp-aligned reconstruction
+        ################################
+
+        group = group.sort_values(
+            "timestamp",
+            kind="stable"
+        )
+
+        for row in group.itertuples(index=False):
+
+            if pd.isna(row.timestamp):
+                continue
+
+            raw = np.asarray(
+                row.raw_values,
+                dtype=float
+            ).copy()
+
+            if not len(raw):
+                continue
+
+            raw[np.isin(
+                raw,
+                [-32767, -32768]
+            )] = np.nan
+
+            values = (
+                raw * row.gain_corrected
+                + row.offset
+            )
+
+            if block_start is None:
+
+                block_start = row.timestamp
+
+            index = int(np.rint(
+
+                (
+                    row.timestamp - block_start
+                ).total_seconds() * fs
+
+            ))
+
+            ################################
+            # Preserve genuine recording gaps
+            ################################
+
+            if index > size:
+
+                flush()
+
+                block_start = row.timestamp
+                parts = []
+                size = 0
+                index = 0
+
+            parts.append(
+                (index, values)
+            )
+
+            size = max(
+                size,
+                index + len(values)
+            )
+
+        flush()
+
+    blocks.sort(
+        key=lambda block: block["timestamp"]
+    )
+
+    print("\nTimestamp-aligned INVP1 reconstruction:")
+    print(f"Reconstructed blocks: {len(blocks):,}")
+
+    return blocks
+
+
 
 
 def inspect_abp_artifact_masks(blocks, duration_sec=20):
@@ -8885,9 +9031,7 @@ def extract_ge_art_map_intervals(
     in_or = in_or.tz_convert("UTC")
     out_or = out_or.tz_convert("UTC")
 
-    surgery_sec = (
-        out_or - in_or
-    ).total_seconds()
+    surgery_sec = ( out_or - in_or ).total_seconds()
 
     if surgery_sec <= 0:
         raise ValueError("Invalid surgical duration")
@@ -8946,12 +9090,72 @@ def extract_ge_art_map_intervals(
             use_autocorrelation=use_autocorrelation
         )
 
+        ################################
+        # Handle rejected fragments
+        ################################
+
         if quality["status"] == "Rejected":
 
-            # Never interpolate across a rejected
-            # waveform fragment
             previous = None
             continue
+
+        ################################
+        # Handle partially accepted fragments
+        ################################
+
+        if quality["status"] == "Accepted_partial":
+
+            # Do not interpolate across rejected cardiac cycles
+            previous = None
+
+            for interval in quality["accepted_intervals"]:
+
+                cycle_start = (start + interval["start_sec"])
+
+                cycle_end = (start + interval["end_sec"])
+
+                map_value = float(interval["MAP"])
+
+                if not np.isfinite(map_value):
+                    continue
+
+                # Preserve surgical and overlap boundaries
+                cycle_start = max(
+                    cycle_start,
+                    last_end,
+                    0.0
+                )
+
+                cycle_end = min(
+                    cycle_end,
+                    surgery_sec
+                )
+
+                if cycle_end <= cycle_start:
+                    continue
+
+                current = {
+
+                    "start_sec": cycle_start,
+                    "end_sec": cycle_end,
+                    "MAP_start": map_value,
+                    "MAP_end": map_value,
+                    "source": "observed",
+                    "SQA_status": "Accepted_partial",
+                    "MAP_method": "Cardiac_cycle_mean"
+                }
+
+                observed.append(current)
+
+                last_end = cycle_end
+
+            previous = None
+
+            continue
+
+        ################################
+        # Handle fully accepted fragments
+        ################################
 
         map_value = float(quality["MAP"])
 
@@ -8991,27 +9195,15 @@ def extract_ge_art_map_intervals(
             if 0 < gap <= max_gap_sec:
 
                 interpolated.append({
+                    "start_sec":previous["end_sec"],
+                    "end_sec": start,
 
-                    "start_sec":
-                        previous["end_sec"],
+                    "MAP_start": previous["MAP_end"],
+                    "MAP_end": map_value,
 
-                    "end_sec":
-                        start,
-
-                    "MAP_start":
-                        previous["MAP_end"],
-
-                    "MAP_end":
-                        map_value,
-
-                    "source":
-                        "interpolated",
-
-                    "SQA_status":
-                        "Not_applicable",
-
-                    "MAP_method":
-                        "Linear_interpolation"
+                    "source": "interpolated",
+                    "SQA_status": "Not_applicable",
+                    "MAP_method": "Linear_interpolation"
                 })
 
         observed.append(current)
@@ -9589,6 +9781,7 @@ def assess_ge_art_fragment(
         "MAP_method": None,
         "complete_cycles": 0,
         "accepted_cycles": 0,
+        "accepted_intervals": [],
         "rejection_reason": None
     }
 
@@ -9607,6 +9800,7 @@ def assess_ge_art_fragment(
     ):
 
         result["rejection_reason"] = "Invalid_fragment"
+
         return result
 
     if np.isin(
@@ -9615,6 +9809,7 @@ def assess_ge_art_fragment(
     ).any():
 
         result["rejection_reason"] = "Digital_sentinel"
+
         return result
 
     if np.isin(
@@ -9623,19 +9818,34 @@ def assess_ge_art_fragment(
     ).any():
 
         result["rejection_reason"] = "Suspected_saturation"
+
         return result
+
+    ################################
+    # Convert digital values to mmHg
+    ################################
 
     pressure = raw * gain + offset
 
     if not np.isfinite(pressure).all():
 
         result["rejection_reason"] = "Nonfinite_pressure"
+
         return result
+
+    ################################
+    # Near-zero waveform screening
+    ################################
 
     if np.mean(np.abs(pressure) < 5) >= 0.95:
 
         result["rejection_reason"] = "Near_zero"
+
         return result
+
+    ################################
+    # Flatline screening
+    ################################
 
     if (
         np.std(raw[:-1]) == 0
@@ -9643,17 +9853,25 @@ def assess_ge_art_fragment(
     ):
 
         result["rejection_reason"] = "Flatline"
+
         return result
 
     ################################
     # Optional autocorrelation screening
     ################################
+
     if use_autocorrelation:
 
-        lag1 = np.corrcoef(raw[:-1], raw[1:])[0, 1]
+        lag1 = np.corrcoef(
+            raw[:-1],
+            raw[1:]
+        )[0, 1]
 
         if not np.isfinite(lag1) or lag1 < 0.80:
-            result["rejection_reason"] = ("Low_autocorrelation")
+
+            result["rejection_reason"] = (
+                "Low_autocorrelation"
+            )
 
             return result
 
@@ -9663,7 +9881,10 @@ def assess_ge_art_fragment(
 
     fragment_map = np.mean(pressure)
 
-    pulse_range = (np.percentile(pressure, 95) - np.percentile(pressure, 5))
+    pulse_range = (
+        np.percentile(pressure, 95)
+        - np.percentile(pressure, 5)
+    )
 
     if not (
         30 <= fragment_map <= 200
@@ -9672,7 +9893,10 @@ def assess_ge_art_fragment(
         and pressure.max() <= 300
     ):
 
-        result["rejection_reason"] = "Pressure_plausibility"
+        result["rejection_reason"] = (
+            "Pressure_plausibility"
+        )
+
         return result
 
     ################################
@@ -9704,6 +9928,7 @@ def assess_ge_art_fragment(
     ):
 
         period = (b - a) / fs
+
         peaks_inside = systolic_peaks[
             (systolic_peaks > a)
             & (systolic_peaks < b)
@@ -9719,8 +9944,13 @@ def assess_ge_art_fragment(
 
         sbp = np.max(cycle)
         dbp = np.min(cycle)
+
         pp = sbp - dbp
-        cycle_map = np.mean(pressure[a:b])
+
+        cycle_map = np.mean(
+            pressure[a:b]
+        )
+
         hr = 60 / period
 
         ################################
@@ -9737,14 +9967,26 @@ def assess_ge_art_fragment(
             else 0.0
         )
 
+        ################################
+        # Individual cardiac cycle criteria
+        ################################
+
         beats.append({
+
             "start": a,
+
             "end": b,
+
             "SBP": sbp,
+
             "DBP": dbp,
+
             "MAP": cycle_map,
+
             "PP": pp,
+
             "HR": hr,
+
             "period": period,
 
             "Q1": bool(
@@ -9760,17 +10002,25 @@ def assess_ge_art_fragment(
                 hr < 20 or hr > 200
             ),
 
-            "Q4": bool(pp < 20),
+            "Q4": bool(
+                pp < 20
+            ),
 
             "Q5": None,
+
             "Q6": None,
+
             "Q7": None,
 
             "Q8": bool(
-                abs(pressure[b] - pressure[a]) > 20
+                abs(
+                    pressure[b] - pressure[a]
+                ) > 20
             ),
 
-            "Q9": bool(mean_dyneg < -3)
+            "Q9": bool(
+                mean_dyneg < -3
+            )
         })
 
     result["complete_cycles"] = len(beats)
@@ -9781,7 +10031,10 @@ def assess_ge_art_fragment(
 
     if beats:
 
+        ################################
         # Consecutive beat criteria
+        ################################
+
         # Never compare across recording gaps
 
         for previous, current in zip(
@@ -9813,8 +10066,13 @@ def assess_ge_art_fragment(
                 ) > 0.5
             )
 
+        ################################
+        # Identify accepted cardiac cycles
+        ################################
+
         criteria = [
-            f"Q{q}" for q in range(1, 10)
+            f"Q{q}"
+            for q in range(1, 10)
         ]
 
         accepted_beats = []
@@ -9827,13 +10085,17 @@ def assess_ge_art_fragment(
             )
 
             if not failed:
+
                 accepted_beats.append(beat)
 
         result["accepted_cycles"] = len(
             accepted_beats
         )
 
+        ################################
         # Summarise assessable criteria
+        ################################
+
         for q in criteria:
 
             evaluated = [
@@ -9848,8 +10110,11 @@ def assess_ge_art_fragment(
                 else None
             )
 
-        # Conservative fragment rejection
-        if len(accepted_beats) != len(beats):
+        ################################
+        # Reject only if no cardiac cycle passes
+        ################################
+
+        if not accepted_beats:
 
             result["rejection_reason"] = (
                 "Beat_quality_failure"
@@ -9857,22 +10122,62 @@ def assess_ge_art_fragment(
 
             return result
 
-        result["MAP"] = np.average(
-            [beat["MAP"] for beat in accepted_beats],
-            weights=[
-                beat["period"]
-                for beat in accepted_beats
-            ]
+        ################################
+        # Preserve accepted cardiac cycle intervals
+        ################################
+
+        result["accepted_intervals"] = [
+
+            {
+                "start_sec": beat["start"] / fs,
+
+                "end_sec": beat["end"] / fs,
+
+                "MAP": float(beat["MAP"])
+            }
+
+            for beat in accepted_beats
+        ]
+
+        ################################
+        # Duration-weighted MAP
+        ################################
+
+        result["MAP"] = float(
+            np.average(
+                [
+                    beat["MAP"]
+                    for beat in accepted_beats
+                ],
+                weights=[
+                    beat["period"]
+                    for beat in accepted_beats
+                ]
+            )
         )
 
-        result["status"] = "Accepted_complete"
         result["MAP_method"] = "Cardiac_cycle_mean"
+
+        ################################
+        # Determine fragment acceptance status
+        ################################
+
+        if len(accepted_beats) == len(beats):
+
+            result["status"] = "Accepted_complete"
+
+        else:
+
+            result["status"] = "Accepted_partial"
 
         return result
 
     ################################
     # 5. Incomplete cardiac cycles
     ################################
+
+    # This section is reached only when no
+    # complete cardiac cycles were identified.
 
     dy = np.diff(pressure)
 
@@ -9884,31 +10189,26 @@ def assess_ge_art_fragment(
         else 0.0
     )
 
-    result["Q1"] = bool(
-        pressure.min() < 20
-        or pressure.max() > 300
-    )
+    ################################
+    # Assess available jSQI criteria
+    ################################
 
-    result["Q2"] = bool(
-        fragment_map < 30
-        or fragment_map > 200
-    )
+    result["Q1"] = bool(pressure.min() < 20 or pressure.max() > 300)
+    result["Q2"] = bool(fragment_map < 30 or fragment_map > 200)
+    result["Q9"] = bool(mean_dyneg < -3)
 
-    result["Q9"] = bool(
-        mean_dyneg < -3
-    )
+    ################################
+    # Reject incomplete fragments
+    # only if assessable criteria fail
+    ################################
 
-    if any(
-        result[q] is True
-        for q in ["Q1", "Q2", "Q9"]
-    ):
-
-        result["rejection_reason"] = (
-            "Fragment_quality_failure"
-        )
-
+    if any(result[q] is True  for q in ["Q1", "Q2", "Q9"]):
+        result["rejection_reason"] = ("Fragment_quality_failure")
         return result
 
+    ################################
+    # Accept incomplete fragment
+    ################################
     result["status"] = "Accepted_incomplete"
     result["MAP"] = fragment_map
     result["MAP_method"] = "Fragment_mean"
@@ -10711,17 +11011,25 @@ def screen_invp1_coverage(
     df_segments,
     in_or,
     out_or,
-    return_intervals=False
+    return_intervals=False,
+    timestamp_aligned=False
 ):
 
     ################################
     # 1. Reconstruct INVP1 blocks
     ################################
 
-    blocks = reconstruct_waveform_blocks(
-        df_segments,
-        "INVP1"
-    )
+    if timestamp_aligned:
+        blocks = reconstruct_invp1_timestamp_blocks(
+            df_segments,
+            "INVP1"
+        )
+
+    else:
+        blocks = reconstruct_waveform_blocks(
+            df_segments,
+            "INVP1"
+        )
 
     if not blocks:
         return pd.DataFrame() if return_intervals else 0.0
@@ -11827,6 +12135,89 @@ def screen_art_channels_full_cohort(
     print(f"\nExported to: {output_path}")
 
     return df_results
+
+
+def load_art_segments_v4(df_files):
+
+    target_channels = {"INVP1", "GE_ART"}
+
+    segments = []
+    errors = []
+
+    df_files = (
+        df_files
+        .drop_duplicates("filepath")
+        .sort_values("waveform_start")
+    )
+
+    for row in df_files.itertuples(index=False):
+
+        try:
+
+            decoded = decode_waveform_file(row.filepath)
+
+        except Exception as e:
+
+            # Skip only the unsuccessful archive.
+            # Continue processing the same LOG_ID.
+
+            errors.append({
+                "filename": row.filename,
+                "error": f"{type(e).__name__}: {e}"
+            })
+
+            continue
+
+        for seg in decoded:
+
+            if seg["channel"] not in target_channels:
+                continue
+
+            segments.append({
+                **seg,
+                "filename": row.filename
+            })
+
+    if not segments:
+
+        return pd.DataFrame(
+            columns=[
+                "channel",
+                "timestamp",
+                "filename",
+                "raw_values",
+                "sample_rate_hz"
+            ]
+        ), errors
+
+    df = pd.DataFrame(segments)
+
+    df["timestamp_original"] = df["timestamp"].copy()
+
+    df["timestamp"] = pd.to_datetime(
+        df["timestamp_original"],
+        format="ISO8601",
+        utc=True,
+        errors="coerce"
+    )
+
+    # Reject only fragments with invalid timestamps.
+    invalid = df["timestamp"].isna()
+
+    for filename, count in (
+        df.loc[invalid, "filename"]
+        .value_counts()
+        .items()
+    ):
+
+        errors.append({
+            "filename": filename,
+            "error": f"Invalid fragment timestamps: {count}"
+        })
+
+    df = df.loc[~invalid].reset_index(drop=True)
+
+    return df, errors
 
 
 

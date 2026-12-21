@@ -3990,6 +3990,5352 @@ def investigate_ge_art_pressure_plausibility():
     return summary, combination_summary
 
 
+
+def inspect_art_raw_quality(n_per_group=20, random_state=42):
+    """
+    Investigate original intraoperative ART waveform availability,
+    blank signals, near-zero pressure, flatlines and low amplitude.
+
+    No SQA, interpolation or waveform feature extraction is applied.
+
+    Keyword arguments:
+    n_per_group: Number of procedures per channel and SQA group.
+    random_state: Random seed for reproducible cohort selection.
+    """
+
+    import matplotlib.pyplot as plt
+
+    ################################
+    # 1. Prepare investigation cohort
+    ################################
+
+    output_dir = BASE / "ART_raw_quality"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    registry = pd.read_csv(
+        BASE / "ART_final_v3" / "ART_features.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    df_files = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_files["LOG_ID"] = df_files["LOG_ID"].astype(str)
+    grouped = df_files.groupby("LOG_ID")
+
+    cohorts = []
+
+    for channel in ["INVP1", "GE_ART"]:
+
+        available = registry.loc[
+            registry[f"{channel}_available"]
+            .astype(str)
+            .str.lower()
+            .eq("true")
+        ].copy()
+
+        for group in ["Pass", "Fail"]:
+
+            if group == "Pass":
+                candidates = available.loc[
+                    available[f"{channel}_observed_sec"] > 0
+                ]
+            else:
+                candidates = available.loc[
+                    available[f"{channel}_observed_sec"] == 0
+                ]
+
+            print(
+                f"{channel} | {group}: "
+                f"{len(candidates):,} candidate LOG_IDs"
+            )
+
+            sample = candidates.sample(
+                n=min(n_per_group, len(candidates)),
+                random_state=random_state
+            ).copy()
+
+            sample["channel"] = channel
+            sample["group"] = group
+
+            cohorts.append(
+                sample[["LOG_ID", "channel", "group"]]
+            )
+
+    cohort = pd.concat(cohorts, ignore_index=True)
+
+    categories = [
+        "blank_invalid",
+        "partly_invalid",
+        "near_zero",
+        "flatline",
+        "low_amplitude",
+        "adequate_amplitude",
+        "too_short"
+    ]
+
+    results = []
+    errors = []
+
+    ################################
+    # 2. Decode and inspect waveforms
+    ################################
+
+    for log_id, targets in tqdm(
+        cohort.groupby("LOG_ID"),
+        total=cohort["LOG_ID"].nunique(),
+        desc="ART raw quality inspection",
+        unit="procedure"
+    ):
+
+        try:
+
+            files = grouped.get_group(log_id)
+
+            boundaries = standardise_surgical_timestamps(
+                files["IN_OR_DTTM"].iloc[0],
+                files["OUT_OR_DTTM"].iloc[0]
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            segments = load_art_segments_for_screening(files)
+
+            for target in targets.itertuples(index=False):
+
+                channel = target.channel
+                group = target.group
+
+                df_channel = segments.loc[
+                    segments["channel"] == channel
+                ].sort_values("timestamp", kind="stable")
+
+                counts = dict.fromkeys(categories, 0)
+                durations = dict.fromkeys(categories, 0.0)
+
+                last_end = 0.0
+                overlap_sec = 0.0
+                invalid_metadata = 0
+
+                for row in df_channel.itertuples(index=False):
+
+                    fs = float(row.sample_rate_hz)
+
+                    raw = np.asarray(
+                        row.raw_values,
+                        dtype=float
+                    )
+
+                    if (
+                        not np.isfinite(fs)
+                        or fs <= 0
+                        or len(raw) == 0
+                    ):
+                        invalid_metadata += 1
+                        continue
+
+                    timestamp = pd.Timestamp(row.timestamp)
+
+                    if timestamp.tzinfo is None:
+                        raise ValueError(
+                            "Expected timezone-aware waveform timestamp"
+                        )
+
+                    start = (timestamp - in_or).total_seconds()
+
+                    end = start + len(raw) / fs
+
+                    ################################
+                    # Restrict to surgical duration
+                    ################################
+
+                    start_clip = max(start, 0.0)
+                    end_clip = min(end, surgery_sec)
+
+                    if end_clip <= start_clip:
+                        continue
+
+                    ################################
+                    # Prevent overlapping duration
+                    # from being counted twice
+                    ################################
+
+                    if start_clip < last_end:
+
+                        overlap_sec += max(
+                            0.0,
+                            min(last_end, end_clip)
+                            - start_clip
+                        )
+
+                        start_clip = max(
+                            start_clip, last_end
+                        )
+
+                    if end_clip <= start_clip:
+                        continue
+
+                    a = max(
+                        0,
+                        int(np.floor(
+                            (start_clip - start) * fs
+                        ))
+                    )
+
+                    b = min(
+                        len(raw),
+                        int(np.ceil(
+                            (end_clip - start) * fs
+                        ))
+                    )
+
+                    raw = raw[a:b]
+
+                    if len(raw) == 0:
+                        continue
+
+                    duration = end_clip - start_clip
+                    last_end = end_clip
+
+                    ################################
+                    # Digital integrity
+                    ################################
+
+                    invalid = (
+                        ~np.isfinite(raw)
+                        | np.isin(raw, [-32767, -32768])
+                    )
+
+                    pressure = (
+                        raw * row.gain_corrected
+                        + row.offset
+                    )
+
+                    invalid |= ~np.isfinite(pressure)
+
+                    ################################
+                    # Classify original waveform
+                    ################################
+
+                    if invalid.mean() >= 0.95:
+
+                        category = "blank_invalid"
+
+                    elif invalid.any():
+
+                        category = "partly_invalid"
+
+                    elif duration < 0.5:
+
+                        category = "too_short"
+
+                    elif np.mean(np.abs(pressure) < 5) >= 0.95:
+
+                        category = "near_zero"
+
+                    elif np.ptp(pressure) <= 1e-8:
+
+                        category = "flatline"
+
+                    else:
+
+                        p5, p95 = np.percentile(
+                            pressure, [5, 95]
+                        )
+
+                        amplitude = p95 - p5
+
+                        if amplitude < 10:
+
+                            category = "low_amplitude"
+
+                        else:
+
+                            category = "adequate_amplitude"
+
+                    counts[category] += 1
+                    durations[category] += duration
+
+                ################################
+                # Procedure-level summary
+                ################################
+
+                recorded_sec = sum(durations.values())
+
+                no_recording_sec = max(
+                    0.0,
+                    surgery_sec - recorded_sec
+                )
+
+                result = {
+                    "LOG_ID": log_id,
+                    "channel": channel,
+                    "group": group,
+                    "surgery_sec": surgery_sec,
+                    "recorded_sec": recorded_sec,
+                    "no_recording_sec": no_recording_sec,
+                    "recorded_pct":
+                        100 * recorded_sec / surgery_sec,
+                    "no_recording_pct":
+                        100 * no_recording_sec / surgery_sec,
+                    "overlap_sec": overlap_sec,
+                    "invalid_metadata_fragments":
+                        invalid_metadata
+                }
+
+                for category in categories:
+
+                    result[f"{category}_fragments"] = (
+                        counts[category]
+                    )
+
+                    result[f"{category}_sec"] = (
+                        durations[category]
+                    )
+
+                    result[f"{category}_pct"] = (
+                        100 * durations[category]
+                        / surgery_sec
+                    )
+
+                poor_signal_sec = sum(
+                    durations[c] for c in [
+                        "blank_invalid",
+                        "partly_invalid",
+                        "near_zero",
+                        "flatline",
+                        "low_amplitude"
+                    ]
+                )
+
+                result["poor_signal_pct_of_recorded"] = (
+                    100 * poor_signal_sec / recorded_sec
+                    if recorded_sec > 0 else np.nan
+                )
+
+                results.append(result)
+
+        except Exception as e:
+
+            errors.append({
+                "LOG_ID": log_id,
+                "error": str(e)
+            })
+
+    ################################
+    # 3. Generate summary
+    ################################
+
+    df_result = pd.DataFrame(results)
+
+    if df_result.empty:
+        print("No completed procedures.")
+        print(pd.DataFrame(errors))
+        return
+
+    summary_rows = []
+
+    for (channel, group), data in df_result.groupby(
+        ["channel", "group"]
+    ):
+
+        summary = {
+            "channel": channel,
+            "group": group,
+            "LOG_IDs": len(data),
+            "no_recording_LOG_IDs":
+                (data["recorded_sec"] == 0).sum(),
+            "recorded_pct_median":
+                data["recorded_pct"].median(),
+            "poor_signal_pct_median":
+                data["poor_signal_pct_of_recorded"].median(),
+            "majority_poor_signal_LOG_IDs": (
+                data["poor_signal_pct_of_recorded"] >= 50
+            ).sum()
+        }
+
+        for category in categories:
+
+            summary[f"{category}_LOG_IDs"] = (
+                data[f"{category}_sec"] > 0
+            ).sum()
+
+            summary[f"{category}_fragments"] = (
+                data[f"{category}_fragments"].sum()
+            )
+
+            summary[f"{category}_pct"] = (
+                100 * data[f"{category}_sec"].sum()
+                / data["surgery_sec"].sum()
+            )
+
+        summary["no_recording_pct"] = (
+            100 * data["no_recording_sec"].sum()
+            / data["surgery_sec"].sum()
+        )
+
+        summary_rows.append(summary)
+
+    df_summary = pd.DataFrame(summary_rows)
+
+    print("\nART original waveform quality summary:")
+
+    print(
+        df_summary[[
+            "channel",
+            "group",
+            "LOG_IDs",
+            "no_recording_LOG_IDs",
+            "recorded_pct_median",
+            "poor_signal_pct_median",
+            "majority_poor_signal_LOG_IDs"
+        ]].round(3).to_string(index=False)
+    )
+
+    print("\nLOG_IDs containing each waveform condition:")
+
+    print(
+        df_summary[
+            ["channel", "group", "LOG_IDs"]
+            + [f"{c}_LOG_IDs" for c in categories]
+        ].to_string(index=False)
+    )
+
+    print("\nFragment counts:")
+
+    print(
+        df_summary[
+            ["channel", "group"]
+            + [f"{c}_fragments" for c in categories]
+        ].to_string(index=False)
+    )
+
+    print("\nPercentage of total surgical duration:")
+
+    print(
+        df_summary[
+            ["channel", "group", "no_recording_pct"]
+            + [f"{c}_pct" for c in categories]
+        ].round(3).to_string(index=False)
+    )
+
+    ################################
+    # 4. Plot waveform quality
+    ################################
+
+    plot_columns = [
+        "adequate_amplitude_pct",
+        "low_amplitude_pct",
+        "flatline_pct",
+        "near_zero_pct",
+        "blank_invalid_pct",
+        "partly_invalid_pct",
+        "too_short_pct",
+        "no_recording_pct"
+    ]
+
+    labels = [
+        "Adequate amplitude",
+        "Low amplitude",
+        "Flatline",
+        "Near zero",
+        "Blank / invalid",
+        "Partly invalid",
+        "Too short",
+        "No recording"
+    ]
+
+    colours = [
+        "#2E8B57",
+        "#F4A261",
+        "#E76F51",
+        "#D62828",
+        "#780000",
+        "#9467BD",
+        "#A0A0A0",
+        "#D9D9D9"
+    ]
+
+    plot_df = df_summary.copy()
+
+    plot_df["label"] = (
+        plot_df["channel"]
+        + " | "
+        + plot_df["group"]
+    )
+
+    plot_df = plot_df.set_index("label")
+
+    ax = plot_df[plot_columns].plot(
+        kind="barh",
+        stacked=True,
+        figsize=(13, 5),
+        color=colours,
+        width=0.65
+    )
+
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("Percentage of total surgical duration (%)")
+    ax.set_ylabel("")
+    ax.set_title("Original intraoperative ART waveform quality")
+
+    ax.legend(
+        labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.15),
+        ncol=4,
+        frameon=False
+    )
+
+    plt.tight_layout()
+
+    plt.savefig(
+        output_dir / "ART_raw_quality_comparison.png",
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.close()
+
+    ################################
+    # 5. Export compact summaries
+    ################################
+
+    df_result.to_csv(
+        output_dir / "ART_raw_quality_procedures.csv",
+        index=False
+    )
+
+    df_summary.to_csv(
+        output_dir / "ART_raw_quality_summary.csv",
+        index=False
+    )
+
+    print(f"\nErrors: {len(errors)}")
+
+    if errors:
+        print(pd.DataFrame(errors).to_string(index=False))
+
+    print(f"\nOutput: {output_dir}")
+
+    return df_result, df_summary
+
+
+
+def investigate_ge_art_failed_waveforms(n_examples=5):
+    """
+    Investigate near-zero and adequate-amplitude GE_ART fragments
+    from the previously selected failed procedures.
+
+    Keyword arguments:
+    n_examples: Maximum number of representative procedures
+        plotted for each waveform condition.
+    """
+
+    import matplotlib.pyplot as plt
+
+    ################################
+    # 1. Configuration
+    ################################
+
+    output_dir = BASE / "GE_ART_failed_waveforms"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    cohort = pd.read_csv(
+        BASE / "ART_raw_quality" / "ART_raw_quality_procedures.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    cohort = cohort.loc[
+        (cohort["channel"] == "GE_ART")
+        & (cohort["group"] == "Fail")
+    ].copy()
+
+    print("\nInvestigation cohort:")
+    print(f"LOG_IDs: {len(cohort):,}")
+
+    conditions = [
+        "near_zero",
+        "adequate_amplitude"
+    ]
+
+    example_ids = {}
+
+    for condition in conditions:
+
+        column = f"{condition}_sec"
+
+        example_ids[condition] = set(
+            cohort.loc[cohort[column] > 0]
+            .nlargest(n_examples, column)["LOG_ID"]
+        )
+
+    df_files = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_files["LOG_ID"] = df_files["LOG_ID"].astype(str)
+
+    grouped = df_files.groupby("LOG_ID")
+
+    records = []
+    errors = []
+
+    examples = {
+        condition: []
+        for condition in conditions
+    }
+
+    ################################
+    # 2. Investigate raw fragments
+    ################################
+
+    for log_id in tqdm(
+        cohort["LOG_ID"],
+        desc="GE_ART failed waveform investigation",
+        unit="procedure"
+    ):
+
+        try:
+
+            files = grouped.get_group(log_id)
+
+            boundaries = standardise_surgical_timestamps(
+                files["IN_OR_DTTM"].iloc[0],
+                files["OUT_OR_DTTM"].iloc[0]
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            segments = load_art_segments_for_screening(files)
+
+            df_art = segments.loc[
+                segments["channel"] == "GE_ART"
+            ].copy()
+
+            df_art = df_art.sort_values(
+                "timestamp", kind="stable"
+            ).reset_index(drop=True)
+
+            procedure_records = []
+
+            ################################
+            # 3. Fragment-level assessment
+            ################################
+
+            for row in df_art.itertuples(index=False):
+
+                fs = float(row.sample_rate_hz)
+
+                raw = np.asarray(
+                    row.raw_values,
+                    dtype=float
+                )
+
+                if (
+                    not np.isfinite(fs)
+                    or fs <= 0
+                    or len(raw) == 0
+                ):
+                    continue
+
+                timestamp = pd.Timestamp(row.timestamp)
+
+                if timestamp.tzinfo is None:
+                    raise ValueError(
+                        "Expected timezone-aware timestamp"
+                    )
+
+                start = (
+                    timestamp - in_or
+                ).total_seconds()
+
+                duration = len(raw) / fs
+                end = start + duration
+
+                # Match production GE_ART eligibility:
+                # complete fragments within surgery.
+
+                if start < 0 or end > surgery_sec:
+                    continue
+
+                if duration < 0.5:
+                    continue
+
+                gain = float(row.gain_corrected)
+                offset = float(row.offset)
+
+                pressure = raw * gain + offset
+
+                invalid = (
+                    ~np.isfinite(raw)
+                    | np.isin(raw, [-32767, -32768])
+                    | ~np.isfinite(pressure)
+                )
+
+                if invalid.any():
+                    continue
+
+                ################################
+                # 4. Classify waveform condition
+                ################################
+
+                p5, p95 = np.percentile(
+                    pressure, [5, 95]
+                )
+
+                amplitude = p95 - p5
+
+                near_zero_fraction = np.mean(
+                    np.abs(pressure) < 5
+                )
+
+                if near_zero_fraction >= 0.95:
+
+                    condition = "near_zero"
+
+                elif amplitude >= 10:
+
+                    condition = "adequate_amplitude"
+
+                else:
+
+                    continue
+
+                ################################
+                # 5. Original pressure statistics
+                ################################
+
+                mean_pressure = np.mean(pressure)
+                min_pressure = np.min(pressure)
+                max_pressure = np.max(pressure)
+
+                raw_values, raw_counts = np.unique(
+                    raw, return_counts=True
+                )
+
+                dominant_index = np.argmax(raw_counts)
+
+                dominant_raw = raw_values[dominant_index]
+
+                dominant_raw_pct = (
+                    100 * raw_counts[dominant_index]
+                    / len(raw)
+                )
+
+                ################################
+                # 6. Actual v3 SQA
+                ################################
+
+                quality = assess_ge_art_fragment(
+                    raw,
+                    fs,
+                    gain,
+                    offset,
+                    use_autocorrelation=False
+                )
+
+                if quality["status"] == "Rejected":
+
+                    reason = quality["rejection_reason"]
+
+                else:
+
+                    reason = "Accepted"
+
+                ################################
+                # 7. Record independent failures
+                ################################
+
+                result = {
+                    "LOG_ID": log_id,
+                    "condition": condition,
+                    "fragment_index": row.Index
+                        if hasattr(row, "Index") else None,
+                    "start_sec": start,
+                    "duration_sec": duration,
+                    "sampling_rate": fs,
+
+                    "gain_original": getattr(
+                        row, "gain_original", np.nan
+                    ),
+
+                    "gain_corrected": gain,
+                    "offset": offset,
+
+                    "raw_min": np.min(raw),
+                    "raw_max": np.max(raw),
+                    "raw_median": np.median(raw),
+                    "dominant_raw": dominant_raw,
+                    "dominant_raw_pct": dominant_raw_pct,
+                    "raw_zero_pct": 100 * np.mean(raw == 0),
+
+                    "mean_pressure": mean_pressure,
+                    "min_pressure": min_pressure,
+                    "max_pressure": max_pressure,
+                    "pressure_p5": p5,
+                    "pressure_p95": p95,
+                    "pressure_amplitude": amplitude,
+
+                    "near_zero_pct":
+                        100 * near_zero_fraction,
+
+                    "digital_saturation": np.isin(
+                        raw, [-2048, 2047]
+                    ).any(),
+
+                    "mean_below_30":
+                        mean_pressure < 30,
+
+                    "mean_above_200":
+                        mean_pressure > 200,
+
+                    "minimum_below_0":
+                        min_pressure < 0,
+
+                    "maximum_above_300":
+                        max_pressure > 300,
+
+                    "amplitude_below_10":
+                        amplitude < 10,
+
+                    "amplitude_above_200":
+                        amplitude > 200,
+
+                    "SQA_status": quality["status"],
+                    "rejection_reason": reason
+                }
+
+                for q in range(1, 10):
+
+                    result[f"Q{q}"] = quality.get(
+                        f"Q{q}"
+                    )
+
+                procedure_records.append(result)
+
+            records.extend(procedure_records)
+
+            ################################
+            # 8. Select representative windows
+            ################################
+
+            df_procedure = pd.DataFrame(
+                procedure_records
+            )
+
+            if df_procedure.empty:
+                continue
+
+            for condition in conditions:
+
+                if log_id not in example_ids[condition]:
+                    continue
+
+                candidates = df_procedure.loc[
+                    df_procedure["condition"] == condition
+                ]
+
+                if candidates.empty:
+                    continue
+
+                median_pressure = candidates[
+                    "mean_pressure"
+                ].median()
+
+                representative_idx = (
+                    candidates["mean_pressure"]
+                    .sub(median_pressure)
+                    .abs()
+                    .idxmin()
+                )
+
+                representative = candidates.loc[
+                    representative_idx
+                ]
+
+                centre = (
+                    representative["start_sec"]
+                    + representative["duration_sec"] / 2
+                )
+
+                window_start = max(0, centre - 5)
+                window_end = min(
+                    surgery_sec,
+                    centre + 5
+                )
+
+                plot_segments = []
+
+                for row in df_art.itertuples(index=False):
+
+                    fs = float(row.sample_rate_hz)
+
+                    if not np.isfinite(fs) or fs <= 0:
+                        continue
+
+                    start = (
+                        pd.Timestamp(row.timestamp) - in_or
+                    ).total_seconds()
+
+                    raw = np.asarray(
+                        row.raw_values, dtype=float
+                    )
+
+                    end = start + len(raw) / fs
+
+                    if (
+                        end <= window_start
+                        or start >= window_end
+                    ):
+                        continue
+
+                    t = start + np.arange(len(raw)) / fs
+
+                    pressure = (
+                        raw * row.gain_corrected
+                        + row.offset
+                    )
+
+                    mask = (
+                        (t >= window_start)
+                        & (t < window_end)
+                    )
+
+                    plot_segments.append({
+                        "t": t[mask] - window_start,
+                        "raw": raw[mask],
+                        "pressure": pressure[mask]
+                    })
+
+                examples[condition].append({
+                    "LOG_ID": log_id,
+                    "segments": plot_segments,
+                    "representative": representative,
+                    "window_start": window_start
+                })
+
+        except Exception as e:
+
+            errors.append({
+                "LOG_ID": log_id,
+                "error": str(e)
+            })
+
+    ################################
+    # 9. Summarise results
+    ################################
+
+    df_result = pd.DataFrame(records)
+
+    if df_result.empty:
+        print("No fragments available.")
+        print(pd.DataFrame(errors))
+        return
+
+    summary = (
+        df_result.groupby("condition")
+        .agg(
+            LOG_IDs=("LOG_ID", "nunique"),
+            fragments=("LOG_ID", "size"),
+            duration_sec=("duration_sec", "sum"),
+            mean_pressure_median=("mean_pressure", "median"),
+            amplitude_median=("pressure_amplitude", "median"),
+            dominant_raw_pct_median=("dominant_raw_pct", "median"),
+            raw_zero_pct_median=("raw_zero_pct", "median")
+        )
+    )
+
+    print("\nGE_ART waveform condition summary:")
+    print(summary.round(3).to_string())
+
+    ################################
+    # 10. Actual rejection reasons
+    ################################
+
+    reasons = (
+        df_result.groupby([
+            "condition",
+            "rejection_reason"
+        ])
+        .agg(
+            fragments=("LOG_ID", "size"),
+            LOG_IDs=("LOG_ID", "nunique"),
+            duration_sec=("duration_sec", "sum")
+        )
+        .reset_index()
+    )
+
+    reasons["percentage"] = (
+        100 * reasons["fragments"]
+        / reasons.groupby("condition")[
+            "fragments"
+        ].transform("sum")
+    )
+
+    print("\nActual v3 SQA rejection reasons:")
+
+    print(
+        reasons.sort_values(
+            ["condition", "fragments"],
+            ascending=[True, False]
+        ).round(3).to_string(index=False)
+    )
+
+    ################################
+    # 11. Independent pressure failures
+    ################################
+
+    criteria = [
+        "digital_saturation",
+        "mean_below_30",
+        "mean_above_200",
+        "minimum_below_0",
+        "maximum_above_300",
+        "amplitude_below_10",
+        "amplitude_above_200"
+    ]
+
+    failure_pct = (
+        df_result.groupby("condition")[criteria]
+        .mean() * 100
+    )
+
+    print("\nIndependent criterion failure percentages:")
+    print(failure_pct.T.round(3).to_string())
+
+    ################################
+    # 12. Pressure distributions
+    ################################
+
+    parameters = [
+        "mean_pressure",
+        "min_pressure",
+        "max_pressure",
+        "pressure_amplitude",
+        "raw_min",
+        "raw_max",
+        "raw_median",
+        "dominant_raw_pct",
+        "raw_zero_pct"
+    ]
+
+    for condition in conditions:
+
+        data = df_result.loc[
+            df_result["condition"] == condition
+        ]
+
+        if data.empty:
+            continue
+
+        print(f"\nPressure distribution: {condition}")
+
+        print(
+            data[parameters].describe(
+                percentiles=[0.05, 0.5, 0.95]
+            ).T.round(3).to_string()
+        )
+
+    ################################
+    # 13. Verify gain and offset
+    ################################
+
+    calibration = (
+        df_result.groupby(
+            [
+                "condition",
+                "sampling_rate",
+                "gain_original",
+                "gain_corrected",
+                "offset"
+            ],
+            dropna=False
+        )
+        .agg(
+            LOG_IDs=("LOG_ID", "nunique"),
+            fragments=("LOG_ID", "size")
+        )
+        .reset_index()
+    )
+
+    print("\nWaveform calibration summary:")
+    print(calibration.to_string(index=False))
+
+    ################################
+    # 14. Common near-zero digital values
+    ################################
+
+    near_zero = df_result.loc[
+        df_result["condition"] == "near_zero"
+    ]
+
+    digital_summary = (
+        near_zero.groupby(
+            [
+                "dominant_raw",
+                "gain_corrected",
+                "offset"
+            ],
+            dropna=False
+        )
+        .agg(
+            fragments=("LOG_ID", "size"),
+            LOG_IDs=("LOG_ID", "nunique"),
+            dominant_raw_pct_median=(
+                "dominant_raw_pct", "median"
+            )
+        )
+        .sort_values("fragments", ascending=False)
+    )
+
+    print("\nMost common dominant near-zero digital values:")
+
+    print(
+        digital_summary.head(15)
+        .round(3).to_string()
+    )
+
+    ################################
+    # 15. Plot representative waveforms
+    ################################
+
+    for condition in conditions:
+
+        selected = examples[condition]
+
+        if not selected:
+            continue
+
+        fig, axes = plt.subplots(
+            len(selected),
+            2,
+            figsize=(15, 3.2 * len(selected)),
+            squeeze=False
+        )
+
+        for i, example in enumerate(selected):
+
+            representative = example[
+                "representative"
+            ]
+
+            for segment in example["segments"]:
+
+                # Plot fragments separately to
+                # preserve original recording gaps.
+
+                axes[i, 0].plot(
+                    segment["t"],
+                    segment["raw"],
+                    color="tab:blue",
+                    linewidth=0.8
+                )
+
+                axes[i, 1].plot(
+                    segment["t"],
+                    segment["pressure"],
+                    color="tab:red",
+                    linewidth=0.8
+                )
+
+            axes[i, 0].set_ylabel(
+                "Digital samples"
+            )
+
+            axes[i, 1].set_ylabel(
+                "Pressure (mmHg)"
+            )
+
+            axes[i, 0].set_title(
+                f"{example['LOG_ID']} | Original digital"
+            )
+
+            axes[i, 1].set_title(
+                f"Calibrated | "
+                f"{representative['rejection_reason']}"
+            )
+
+            axes[i, 1].axhline(
+                0, color="black",
+                linestyle=":", alpha=0.6
+            )
+
+            axes[i, 1].axhline(
+                30, color="orange",
+                linestyle="--", alpha=0.6
+            )
+
+            for ax in axes[i]:
+
+                ax.set_xlabel(
+                    "Elapsed window time (s)"
+                )
+
+                ax.grid(alpha=0.2)
+
+        fig.suptitle(
+            f"Rejected GE_ART: {condition.replace('_', ' ')}",
+            fontsize=14
+        )
+
+        plt.tight_layout()
+
+        plt.savefig(
+            output_dir / f"GE_ART_{condition}.png",
+            dpi=200,
+            bbox_inches="tight"
+        )
+
+        plt.close(fig)
+
+    ################################
+    # 16. Export compact summaries only
+    ################################
+
+    reasons.to_csv(
+        output_dir / "GE_ART_rejection_reasons.csv",
+        index=False
+    )
+
+    print(f"\nErrors: {len(errors)}")
+
+    if errors:
+        print(
+            pd.DataFrame(errors)
+            .to_string(index=False)
+        )
+
+    print(f"\nOutput: {output_dir}")
+
+    return df_result, reasons
+
+
+
+def inspect_ge_art_passed_waveforms(n_examples=5):
+    """
+    Generate representative waveform plots from accepted
+    GE_ART procedures.
+
+    Keyword arguments:
+    n_examples: Number of accepted procedures to inspect.
+    """
+
+    import matplotlib.pyplot as plt
+
+    output_dir = BASE / "GE_ART_passed_waveforms"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    ################################
+    # 1. Select accepted procedures
+    ################################
+
+    cohort = pd.read_csv(
+        BASE / "ART_raw_quality" / "ART_raw_quality_procedures.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    cohort = cohort.loc[
+        (cohort["channel"] == "GE_ART")
+        & (cohort["group"] == "Pass")
+    ].nlargest(n_examples, "adequate_amplitude_sec")
+
+    df_files = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_files["LOG_ID"] = df_files["LOG_ID"].astype(str)
+
+    grouped = df_files.groupby("LOG_ID")
+
+    fig, axes = plt.subplots(
+        len(cohort),
+        2,
+        figsize=(15, 3.2 * len(cohort)),
+        squeeze=False
+    )
+
+    results = []
+    errors = []
+
+    ################################
+    # 2. Inspect accepted waveforms
+    ################################
+
+    for i, log_id in enumerate(tqdm(
+        cohort["LOG_ID"],
+        desc="GE_ART passed waveform inspection"
+    )):
+
+        try:
+
+            files = grouped.get_group(log_id)
+
+            boundaries = standardise_surgical_timestamps(
+                files["IN_OR_DTTM"].iloc[0],
+                files["OUT_OR_DTTM"].iloc[0]
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            segments = load_art_segments_for_screening(files)
+
+            df_art = segments.loc[
+                segments["channel"] == "GE_ART"
+            ].sort_values("timestamp").copy()
+
+            df_art = df_art.reset_index(drop=True)
+
+            ################################
+            # 3. Find an accepted fragment
+            ################################
+
+            accepted = None
+
+            # Search near the middle of surgery.
+
+            df_art["start_sec"] = (
+                df_art["timestamp"] - in_or
+            ).dt.total_seconds()
+
+            df_art["distance_from_middle"] = (
+                df_art["start_sec"] - surgery_sec / 2
+            ).abs()
+
+            candidates = df_art.sort_values(
+                "distance_from_middle"
+            )
+
+            for row in candidates.itertuples(index=False):
+
+                fs = float(row.sample_rate_hz)
+
+                raw = np.asarray(
+                    row.raw_values, dtype=float
+                )
+
+                if (
+                    not np.isfinite(fs)
+                    or fs <= 0
+                    or len(raw) == 0
+                ):
+                    continue
+
+                start = row.start_sec
+                end = start + len(raw) / fs
+
+                if start < 0 or end > surgery_sec:
+                    continue
+
+                quality = assess_ge_art_fragment(
+                    raw,
+                    fs,
+                    row.gain_corrected,
+                    row.offset,
+                    use_autocorrelation=False
+                )
+
+                if quality["status"] in [
+                    "Accepted_complete",
+                    "Accepted_incomplete"
+                ]:
+
+                    accepted = {
+                        "start": start,
+                        "end": end,
+                        "MAP": quality["MAP"],
+                        "status": quality["status"],
+                        "MAP_method": quality["MAP_method"],
+                        "fs": fs
+                    }
+
+                    break
+
+            if accepted is None:
+                raise ValueError("No accepted fragment found")
+
+            ################################
+            # 4. Prepare 10-second window
+            ################################
+
+            centre = (
+                accepted["start"] + accepted["end"]
+            ) / 2
+
+            window_start = max(0, centre - 5)
+            window_end = min(
+                surgery_sec, window_start + 10
+            )
+
+            window = df_art.loc[
+                (df_art["start_sec"] >= window_start - 2)
+                & (df_art["start_sec"] < window_end)
+            ]
+
+            ################################
+            # 5. Plot original fragments
+            ################################
+
+            for row in window.itertuples(index=False):
+
+                fs = float(row.sample_rate_hz)
+
+                if not np.isfinite(fs) or fs <= 0:
+                    continue
+
+                raw = np.asarray(
+                    row.raw_values, dtype=float
+                )
+
+                t = (
+                    row.start_sec
+                    + np.arange(len(raw)) / fs
+                )
+
+                pressure = (
+                    raw * row.gain_corrected
+                    + row.offset
+                )
+
+                mask = (
+                    (t >= window_start)
+                    & (t < window_end)
+                )
+
+                t = t[mask] - window_start
+
+                axes[i, 0].plot(
+                    t,
+                    raw[mask],
+                    color="tab:blue",
+                    linewidth=0.8
+                )
+
+                axes[i, 1].plot(
+                    t,
+                    pressure[mask],
+                    color="tab:red",
+                    linewidth=0.8
+                )
+
+            ################################
+            # 6. Reference lines
+            ################################
+
+            axes[i, 1].axhline(
+                0,
+                color="black",
+                linestyle=":",
+                alpha=0.6
+            )
+
+            axes[i, 1].axhline(
+                30,
+                color="orange",
+                linestyle="--",
+                alpha=0.6
+            )
+
+            ################################
+            # 7. Highlight accepted fragment
+            ################################
+
+            for ax in axes[i]:
+
+                ax.set_xlabel(
+                    "Elapsed window time (s)"
+                )
+
+                ax.grid(alpha=0.2)
+
+            axes[i, 0].set_ylabel(
+                "Digital samples"
+            )
+
+            axes[i, 1].set_ylabel(
+                "Pressure (mmHg)"
+            )
+
+            axes[i, 0].set_title(
+                f"{log_id} | Original digital"
+            )
+
+            axes[i, 1].set_title(
+                f"Calibrated | {accepted['status']} | "
+                f"MAP = {accepted['MAP']:.2f} mmHg"
+            )
+
+            results.append({
+                "LOG_ID": log_id,
+                "sampling_rate": accepted["fs"],
+                "SQA_status": accepted["status"],
+                "MAP_method": accepted["MAP_method"],
+                "MAP": accepted["MAP"]
+            })
+
+        except Exception as e:
+
+            errors.append({
+                "LOG_ID": log_id,
+                "error": str(e)
+            })
+
+            for ax in axes[i]:
+                ax.set_title(f"{log_id} | Error")
+
+    ################################
+    # 8. Export comparison plot
+    ################################
+
+    fig.suptitle(
+        "Accepted GE_ART waveforms",
+        fontsize=14
+    )
+
+    plt.tight_layout()
+
+    output_file = (
+        output_dir / "GE_ART_passed_waveforms.png"
+    )
+
+    plt.savefig(
+        output_file,
+        dpi=300,
+        bbox_inches="tight"
+    )
+
+    plt.close(fig)
+
+    ################################
+    # 9. Print summary
+    ################################
+
+    print("\nAccepted GE_ART waveform examples:")
+
+    print(
+        pd.DataFrame(results)
+        .round(3)
+        .to_string(index=False)
+    )
+
+    print(f"\nErrors: {len(errors)}")
+
+    if errors:
+        print(
+            pd.DataFrame(errors)
+            .to_string(index=False)
+        )
+
+    print(f"\nExported: {output_file}")
+
+    return pd.DataFrame(results)
+
+
+def inspect_art_sqa_retention():
+
+    raw_quality = pd.read_csv(
+        BASE / "ART_raw_quality" / "ART_raw_quality_procedures.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    registry = pd.read_csv(
+        BASE / "ART_final_v3" / "ART_features.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    df = raw_quality.merge(
+        registry[[
+            "LOG_ID",
+            "INVP1_observed_sec",
+            "GE_ART_observed_sec"
+        ]],
+        on="LOG_ID",
+        validate="many_to_one"
+    )
+
+    df["observed_MAP_sec"] = np.where(
+        df["channel"] == "INVP1",
+        df["INVP1_observed_sec"],
+        df["GE_ART_observed_sec"]
+    )
+
+    df["retained_pct"] = (
+        100 * df["observed_MAP_sec"]
+        / df["recorded_sec"].replace(0, np.nan)
+    )
+
+    df["not_retained_pct"] = (
+        100 - df["retained_pct"]
+    )
+
+    print("\nIndividual LOG_ID retention:")
+
+    print(
+        df[[
+            "LOG_ID",
+            "channel",
+            "group",
+            "recorded_sec",
+            "observed_MAP_sec",
+            "retained_pct",
+            "not_retained_pct"
+        ]]
+        .sort_values(["channel", "group", "retained_pct"])
+        .round(3)
+        .to_string(index=False)
+    )
+
+    print("\nMAP retention summary:")
+
+    print(
+        df.groupby(["channel", "group"])[
+            ["retained_pct", "not_retained_pct"]
+        ]
+        .describe()
+        .round(3)
+        .to_string()
+    )
+
+    return df
+
+
+
+def audit_art_stage_loss(n_per_group=20):
+
+    import os
+    import contextlib
+    import tempfile
+
+    from collections import Counter
+    from unittest.mock import patch
+
+    import mover_waveform_validation as wv
+
+    from waveform_decode import standardise_surgical_timestamps
+
+    registry = pd.read_csv(
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ART_final_v3"
+        / "ART_features.csv"
+    )
+
+    inventory = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    inventory["LOG_ID"] = inventory["LOG_ID"].astype(str)
+    grouped = inventory.groupby("LOG_ID", sort=False)
+
+    ################################
+    # 1. Select validation cohort
+    ################################
+
+    cohort = []
+
+    for channel in ["INVP1", "GE_ART"]:
+
+        available = registry.loc[
+            registry[f"{channel}_available"]
+            .astype(str).str.lower().eq("true")
+            & registry[f"{channel}_observed_sec"].notna()
+        ]
+
+        for group in ["Pass", "Fail"]:
+
+            candidates = available.loc[
+                available[f"{channel}_observed_sec"].gt(0)
+                if group == "Pass"
+                else available[f"{channel}_observed_sec"].eq(0)
+            ]
+
+            selected = candidates.sample(
+                n=min(n_per_group, len(candidates)),
+                random_state=42
+            )
+
+            for log_id in selected["LOG_ID"]:
+
+                cohort.append((str(log_id), channel, group))
+
+    ################################
+    # 2. Preserve original functions
+    ################################
+
+    original_beats = wv.extract_abp_beat_features
+    original_jsqi = wv.assess_abp_jsqi
+    original_postprocess = wv.postprocess_abp_blocks
+    original_map = wv.consolidate_abp_map_timeseries
+    original_fragment = wv.assess_ge_art_fragment
+
+    records = []
+    errors = []
+
+    with (
+        tempfile.TemporaryDirectory() as temp_dir,
+        open(os.devnull, "w") as quiet
+    ):
+
+        for log_id, channel, group in tqdm(
+            cohort,
+            desc="ART stage loss audit"
+        ):
+
+            counts = Counter()
+
+            ################################
+            # 3. INVP1 diagnostic wrappers
+            ################################
+
+            def inspect_beats(signal, fs):
+
+                valid = np.isfinite(signal)
+
+                counts["finite_signal_sec"] += valid.sum() / fs
+
+                edges = np.diff(
+                    np.r_[False, valid, False].astype(int)
+                )
+
+                lengths = (
+                    np.flatnonzero(edges == -1)
+                    - np.flatnonzero(edges == 1)
+                )
+
+                counts["short_run_sec"] += (
+                    lengths[lengths < np.ceil(8 * fs)].sum()
+                    / fs
+                )
+
+                return original_beats(signal, fs)
+
+            def inspect_jsqi(beats):
+
+                quality = original_jsqi(beats)
+
+                if not quality.empty:
+
+                    counts["candidate_beats"] += len(quality)
+
+                    counts["physiological_pass"] += (
+                        ~quality["Combined_bad"]
+                    ).sum()
+
+                    counts["onset_only_rejection"] += (
+                        ~quality["Combined_bad"]
+                        & ~quality["Isolated_good_beat"]
+                        & quality["Insufficient_onsets"]
+                    ).sum()
+
+                    counts["isolated_good_rejection"] += (
+                        quality["Isolated_good_beat"]
+                    ).sum()
+
+                    counts["final_accepted_beats"] += (
+                        ~quality["Final_bad"]
+                    ).sum()
+
+                return quality
+
+            def inspect_postprocess(blocks):
+
+                counts["before_postprocess_sec"] += sum(
+                    np.isfinite(b["filtered"]).sum() / b["fs"]
+                    for b in blocks
+                )
+
+                processed = original_postprocess(blocks)
+
+                counts["after_postprocess_sec"] += sum(
+                    np.isfinite(b["filtered"]).sum() / b["fs"]
+                    for b in processed
+                )
+
+                return processed
+
+            def inspect_map(
+                blocks,
+                min_coverage=0.90,
+                allowed_channels=("INVP1",)
+            ):
+
+                baseline = original_map(
+                    blocks,
+                    min_coverage=min_coverage,
+                    allowed_channels=allowed_channels
+                )
+
+                comparison = original_map(
+                    blocks,
+                    min_coverage=0.0,
+                    allowed_channels=allowed_channels
+                )
+
+                counts["MAP_bins_before_90pct"] += (
+                    comparison["MAP"].notna().sum()
+                )
+
+                counts["MAP_bins_after_90pct"] += (
+                    baseline["MAP"].notna().sum()
+                )
+
+                return baseline
+
+            ################################
+            # 4. GE_ART diagnostic wrapper
+            ################################
+
+            def inspect_fragment(*args, **kwargs):
+
+                result = original_fragment(*args, **kwargs)
+
+                counts["total_fragments"] += 1
+                counts["complete_cycles"] += result["complete_cycles"]
+                counts["accepted_cycles"] += result["accepted_cycles"]
+
+                if result["status"] == "Rejected":
+
+                    counts["rejected_fragments"] += 1
+
+                    reason = result["rejection_reason"]
+
+                    counts[f"rejected_{reason}"] += 1
+
+                    if result["accepted_cycles"] > 0:
+
+                        counts["partially_valid_fragments"] += 1
+
+                        counts["discarded_valid_cycles"] += (
+                            result["accepted_cycles"]
+                        )
+
+                return result
+
+            ################################
+            # 5. Run unchanged V3 pipeline
+            ################################
+
+            try:
+
+                files = grouped.get_group(log_id)
+
+                boundaries = standardise_surgical_timestamps(
+                    files["IN_OR_DTTM"].iloc[0],
+                    files["OUT_OR_DTTM"].iloc[0]
+                )
+
+                in_or = boundaries["IN_OR_UTC"]
+                out_or = boundaries["OUT_OR_UTC"]
+
+                with (
+                    contextlib.redirect_stdout(quiet),
+                    contextlib.redirect_stderr(quiet)
+                ):
+
+                    segments = wv.load_art_segments_for_screening(
+                        files
+                    )
+
+                    if channel == "INVP1":
+
+                        with (
+                            patch.object(wv, "OUTPUT_DIR", temp_dir),
+                            patch.object(
+                                wv, "extract_abp_beat_features",
+                                inspect_beats
+                            ),
+                            patch.object(
+                                wv, "assess_abp_jsqi",
+                                inspect_jsqi
+                            ),
+                            patch.object(
+                                wv, "postprocess_abp_blocks",
+                                inspect_postprocess
+                            ),
+                            patch.object(
+                                wv, "consolidate_abp_map_timeseries",
+                                inspect_map
+                            )
+                        ):
+
+                            intervals = wv.screen_invp1_coverage(
+                                segments.loc[
+                                    segments["channel"] == "INVP1"
+                                ],
+                                in_or,
+                                out_or,
+                                return_intervals=True
+                            )
+
+                    else:
+
+                        with patch.object(
+                            wv,
+                            "assess_ge_art_fragment",
+                            inspect_fragment
+                        ):
+
+                            intervals, _, _ = (
+                                wv.extract_ge_art_map_intervals(
+                                    segments,
+                                    in_or,
+                                    out_or,
+                                    max_gap_sec=0.0,
+                                    use_autocorrelation=False
+                                )
+                            )
+
+                counts["observed_MAP_sec"] = (
+                    intervals["duration_sec"].sum()
+                    if not intervals.empty else 0.0
+                )
+
+                records.append({
+                    "LOG_ID": log_id,
+                    "channel": channel,
+                    "group": group,
+                    **dict(counts)
+                })
+
+            except Exception as e:
+
+                errors.append({
+                    "LOG_ID": log_id,
+                    "channel": channel,
+                    "error": str(e)
+                })
+
+    ################################
+    # 6. Summarise results
+    ################################
+
+    result = pd.DataFrame(records)
+
+    if result.empty:
+
+        print("No completed procedures.")
+        print(pd.DataFrame(errors))
+        return result
+
+    invp1 = result.loc[result["channel"] == "INVP1"]
+    ge_art = result.loc[result["channel"] == "GE_ART"]
+
+    print("\nINVP1 stage loss summary:")
+
+    invp1_columns = [
+        "finite_signal_sec",
+        "short_run_sec",
+        "candidate_beats",
+        "physiological_pass",
+        "onset_only_rejection",
+        "isolated_good_rejection",
+        "final_accepted_beats",
+        "before_postprocess_sec",
+        "after_postprocess_sec",
+        "MAP_bins_before_90pct",
+        "MAP_bins_after_90pct",
+        "observed_MAP_sec"
+    ]
+
+    print(
+        invp1.reindex(
+            columns=["group"] + invp1_columns
+        )
+        .groupby("group")
+        .sum()
+        .T.round(3)
+    )
+
+    print("\nGE_ART stage loss summary:")
+
+    ge_art_columns = [
+        "total_fragments",
+        "rejected_fragments",
+        "complete_cycles",
+        "accepted_cycles",
+        "partially_valid_fragments",
+        "discarded_valid_cycles",
+        "observed_MAP_sec"
+    ]
+
+    ge_art_columns += [
+        c for c in ge_art.columns
+        if c.startswith("rejected_")
+        and c != "rejected_fragments"
+    ]
+
+    print(
+        ge_art.reindex(
+            columns=["group"] + ge_art_columns
+        )
+        .groupby("group")
+        .sum()
+        .T.round(3)
+    )
+
+    print(f"\nCompleted: {len(result)}")
+    print(f"Errors: {len(errors)}")
+
+    if errors:
+        print(pd.DataFrame(errors).to_string(index=False))
+
+    return result
+
+
+
+def inspect_ge_art_event_assessability(n_per_group=10):
+
+    import os
+    import contextlib
+
+    from waveform_decode import standardise_surgical_timestamps
+
+    from mover_waveform_validation import (
+        load_art_segments_for_screening,
+        extract_ge_art_map_intervals
+    )
+
+    MIN_EVENT_SEC = 60.0
+    GAP_TOLERANCE_SEC = 1e-6
+
+    ################################
+    # 1. Load existing ART results
+    ################################
+
+    registry = pd.read_csv(
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ART_final_v3"
+        / "ART_features.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    candidates = registry.loc[
+        registry["ART_selected_channel"] == "GE_ART"
+    ].copy()
+
+    print(f"\nGE_ART selected LOG_IDs: {len(candidates):,}")
+
+    ################################
+    # 2. Select validation cohort
+    ################################
+
+    high_coverage = candidates.nlargest(
+        n_per_group,
+        "ART_observed_coverage_pct"
+    ).copy()
+
+    high_coverage["group"] = "High_coverage"
+
+    remaining = candidates.loc[
+        ~candidates["LOG_ID"].isin(high_coverage["LOG_ID"])
+    ]
+
+    random_sample = remaining.sample(
+        n=min(n_per_group, len(remaining)),
+        random_state=42
+    ).copy()
+
+    random_sample["group"] = "Random"
+
+    cohort = pd.concat(
+        [high_coverage, random_sample],
+        ignore_index=True
+    )
+
+    ################################
+    # 3. Load waveform inventory
+    ################################
+
+    inventory = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    inventory["LOG_ID"] = inventory["LOG_ID"].astype(str)
+
+    grouped = inventory.groupby("LOG_ID", sort=False)
+
+    records = []
+    errors = []
+
+    ################################
+    # 4. Inspect continuous MAP runs
+    ################################
+
+    with open(os.devnull, "w") as quiet:
+
+        for row in tqdm(
+            cohort.itertuples(index=False),
+            total=len(cohort),
+            desc="GE_ART event assessability"
+        ):
+
+            try:
+
+                files = grouped.get_group(row.LOG_ID)
+
+                boundaries = standardise_surgical_timestamps(
+                    files["IN_OR_DTTM"].iloc[0],
+                    files["OUT_OR_DTTM"].iloc[0]
+                )
+
+                in_or = boundaries["IN_OR_UTC"]
+                out_or = boundaries["OUT_OR_UTC"]
+
+                with (
+                    contextlib.redirect_stdout(quiet),
+                    contextlib.redirect_stderr(quiet)
+                ):
+
+                    segments = load_art_segments_for_screening(
+                        files
+                    )
+
+                    intervals, _, surgery_sec = (
+                        extract_ge_art_map_intervals(
+                            segments,
+                            in_or,
+                            out_or,
+                            max_gap_sec=0.0,
+                            use_autocorrelation=False
+                        )
+                    )
+
+                intervals = intervals.sort_values(
+                    "start_sec"
+                ).reset_index(drop=True)
+
+                starts = intervals["start_sec"].to_numpy()
+                ends = intervals["end_sec"].to_numpy()
+
+                ################################
+                # Identify continuous MAP runs
+                ################################
+
+                if len(intervals) > 0:
+
+                    gaps = starts[1:] - ends[:-1]
+
+                    breaks = np.flatnonzero(
+                        gaps > GAP_TOLERANCE_SEC
+                    ) + 1
+
+                    run_start_indices = np.r_[0, breaks]
+
+                    run_end_indices = np.r_[
+                        breaks - 1,
+                        len(intervals) - 1
+                    ]
+
+                    run_durations = (
+                        ends[run_end_indices]
+                        - starts[run_start_indices]
+                    )
+
+                else:
+
+                    gaps = np.array([])
+                    run_durations = np.array([])
+
+                qualifying_runs = run_durations[
+                    run_durations >= MIN_EVENT_SEC
+                ]
+
+                observed_sec = (
+                    intervals["duration_sec"].sum()
+                    if not intervals.empty else 0.0
+                )
+
+                positive_gaps = gaps[
+                    gaps > GAP_TOLERANCE_SEC
+                ]
+
+                ################################
+                # Record assessability
+                ################################
+
+                records.append({
+
+                    "LOG_ID": row.LOG_ID,
+                    "group": row.group,
+
+                    "surgery_minutes": surgery_sec / 60,
+
+                    "MAP_coverage_pct":
+                        100 * observed_sec / surgery_sec,
+
+                    "observed_MAP_sec": observed_sec,
+
+                    "registry_match": np.isclose(
+                        observed_sec,
+                        row.GE_ART_observed_sec,
+                        atol=1e-6,
+                        rtol=0
+                    ),
+
+                    "continuous_runs": len(run_durations),
+
+                    "median_run_sec":
+                        np.median(run_durations)
+                        if len(run_durations) else np.nan,
+
+                    "longest_run_sec":
+                        np.max(run_durations)
+                        if len(run_durations) else 0.0,
+
+                    "median_gap_sec":
+                        np.median(positive_gaps)
+                        if len(positive_gaps) else np.nan,
+
+                    "runs_ge_60sec":
+                        len(qualifying_runs),
+
+                    "assessable_duration_sec":
+                        qualifying_runs.sum(),
+
+                    "assessable_coverage_pct":
+                        100 * qualifying_runs.sum() / surgery_sec,
+
+                    "event_assessable":
+                        len(qualifying_runs) > 0,
+
+                    "hypo_dur_65": row.hypo_dur_65,
+
+                    "num_hypo_events_65":
+                        row.num_hypo_events_65,
+
+                    "hypo_dur_55": row.hypo_dur_55,
+
+                    "num_hypo_events_55":
+                        row.num_hypo_events_55
+
+                })
+
+            except Exception as e:
+
+                errors.append({
+                    "LOG_ID": row.LOG_ID,
+                    "error": str(e)
+                })
+
+    ################################
+    # 5. Display results
+    ################################
+
+    result = pd.DataFrame(records)
+
+    if result.empty:
+
+        print("No completed procedures.")
+        print(pd.DataFrame(errors))
+        return result
+
+    print("\nIndividual GE_ART event assessability:")
+
+    print(
+        result.round(3).to_string(index=False)
+    )
+
+    print("\nEvent assessability summary:")
+
+    print(
+        result.groupby("group").agg(
+
+            LOG_IDs=("LOG_ID", "nunique"),
+
+            registry_matches=("registry_match", "sum"),
+
+            coverage_median_pct=(
+                "MAP_coverage_pct", "median"
+            ),
+
+            longest_run_median_sec=(
+                "longest_run_sec", "median"
+            ),
+
+            longest_run_max_sec=(
+                "longest_run_sec", "max"
+            ),
+
+            median_gap_sec=(
+                "median_gap_sec", "median"
+            ),
+
+            total_runs_ge_60sec=(
+                "runs_ge_60sec", "sum"
+            ),
+
+            assessable_LOG_IDs=(
+                "event_assessable", "sum"
+            ),
+
+            assessable_coverage_median_pct=(
+                "assessable_coverage_pct", "median"
+            )
+
+        ).round(3).to_string()
+    )
+
+    print("\nOverall event assessability:")
+
+    print(result["event_assessable"].value_counts())
+
+    print(f"\nCompleted: {len(result)}")
+    print(f"Errors: {len(errors)}")
+
+    if errors:
+
+        print(pd.DataFrame(errors).to_string(index=False))
+
+    return result
+
+
+def inspect_art_arterial_line_availability():
+
+    registry = pd.read_csv(
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ART_final_v3"
+        / "ART_features.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    lda = pd.read_csv(
+        CSV_M_LDA,
+        low_memory=False
+    )
+
+    lda.columns = lda.columns.str.upper()
+    lda["LOG_ID"] = lda["LOG_ID"].astype(str)
+
+    ################################
+    # 1. Identify arterial line records
+    ################################
+
+    text_columns = [
+        c for c in [
+            "FLO_MEAS_NAME",
+            "DESCRIPTION",
+            "LINE_GROUP_NAME"
+        ]
+        if c in lda.columns
+    ]
+
+    text = (
+        lda[text_columns]
+        .fillna("")
+        .astype(str)
+        .agg(" | ".join, axis=1)
+    )
+
+    arterial_mask = text.str.contains(
+        r"\barterial\s+line\b"
+        r"|\barterial\s+catheter\b"
+        r"|\ba[- ]line\b",
+        case=False,
+        regex=True,
+        na=False
+    )
+
+    arterial = lda.loc[arterial_mask].copy()
+
+    print("\nIdentified arterial line device names:")
+
+    print(
+        arterial["FLO_MEAS_NAME"]
+        .value_counts()
+        .to_string()
+    )
+
+    arterial_ids = set(arterial["LOG_ID"])
+
+    registry["arterial_line_documented"] = (
+        registry["LOG_ID"].isin(arterial_ids)
+    )
+
+    ################################
+    # 2. Compare with ART SQA results
+    ################################
+
+    print("\nArterial line documentation by ART status:")
+
+    print(
+        pd.crosstab(
+            registry["ART_selection_status"],
+            registry["arterial_line_documented"],
+            margins=True
+        )
+    )
+
+    records = []
+
+    for channel in ["INVP1", "GE_ART"]:
+
+        available = registry.loc[
+            registry[f"{channel}_available"]
+            .astype(str).str.lower().eq("true")
+            & registry[f"{channel}_observed_sec"].notna()
+        ].copy()
+
+        available["SQA_status"] = np.where(
+            available[f"{channel}_observed_sec"] > 0,
+            "Pass",
+            "Fail"
+        )
+
+        for group, data in available.groupby("SQA_status"):
+
+            documented = data["arterial_line_documented"].sum()
+
+            records.append({
+
+                "channel": channel,
+                "SQA_status": group,
+
+                "LOG_IDs": len(data),
+
+                "arterial_line_documented":
+                    documented,
+
+                "no_arterial_line_documented":
+                    len(data) - documented,
+
+                "documented_pct":
+                    100 * documented / len(data)
+
+            })
+
+    summary = pd.DataFrame(records)
+
+    print("\nART SQA versus arterial line documentation:")
+
+    print(
+        summary.round(3).to_string(index=False)
+    )
+
+    return summary
+
+
+
+def compare_art_v3_v4():
+
+    base = Path(WAVEFORM_VALIDATION_DIR_M)
+
+    v3 = pd.read_csv(
+        base / "ART_final_v3" / "ART_features.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    v4 = pd.read_csv(
+        base / "ART_final_v4" / "ART_features_test.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    ART_FEATURES = [
+        "MAP_min",
+        "MAP_p5",
+        "MAP_CV",
+        "AUT_65",
+        "TWA_65",
+        "hypo_dur_65",
+        "hypo_fraction_65",
+        "num_hypo_events_65",
+        "len_hypo_event_avg_65",
+        "AUT_55",
+        "TWA_55",
+        "hypo_dur_55",
+        "hypo_fraction_55",
+        "num_hypo_events_55",
+        "len_hypo_event_avg_55"
+    ]
+
+    for df in [v3, v4]:
+
+        df["available_features"] = (
+            df[ART_FEATURES].notna().sum(axis=1)
+        )
+
+    ################################
+    # Match identical LOG_IDs
+    ################################
+
+    comparison = v3.merge(
+        v4,
+        on="LOG_ID",
+        suffixes=("_v3", "_v4"),
+        how="inner",
+        validate="one_to_one"
+    )
+
+    if len(comparison) != len(v4):
+
+        raise ValueError(
+            "V3 and V4 cohort mismatch"
+        )
+
+    ################################
+    # Feature recovery and loss
+    ################################
+
+    comparison["recovered"] = (
+
+        comparison["available_features_v3"].eq(0)
+
+        & comparison["available_features_v4"].gt(0)
+
+    )
+
+    comparison["lost"] = (
+
+        comparison["available_features_v3"].gt(0)
+
+        & comparison["available_features_v4"].eq(0)
+
+    )
+
+    comparison["feature_gain"] = (
+
+        comparison["available_features_v4"]
+
+        - comparison["available_features_v3"]
+
+    )
+
+    comparison["coverage_change_pp"] = (
+
+        comparison["ART_observed_coverage_pct_v4"]
+
+        - comparison["ART_observed_coverage_pct_v3"]
+
+    )
+
+    comparison["INVP1_coverage_change_pp"] = (
+
+        comparison["INVP1_coverage_pct_v4"]
+
+        - comparison["INVP1_coverage_pct_v3"]
+
+    )
+
+    comparison["GE_ART_coverage_change_pp"] = (
+
+        comparison["GE_ART_coverage_pct_v4"]
+
+        - comparison["GE_ART_coverage_pct_v3"]
+
+    )
+
+    ################################
+    # Individual LOG_ID comparison
+    ################################
+
+    columns = [
+        "LOG_ID",
+        "ART_selection_status_v3",
+        "ART_selection_status_v4",
+        "ART_selected_channel_v3",
+        "ART_selected_channel_v4",
+        "ART_observed_coverage_pct_v3",
+        "ART_observed_coverage_pct_v4",
+        "coverage_change_pp",
+        "available_features_v3",
+        "available_features_v4",
+        "feature_gain"
+    ]
+
+    print("\nIndividual LOG_ID comparison:")
+
+    print(
+        comparison[columns]
+        .round(3)
+        .to_string(index=False)
+    )
+
+    ################################
+    # Status transition
+    ################################
+
+    print("\nART selection status transition:")
+
+    print(
+        pd.crosstab(
+            comparison["ART_selection_status_v3"],
+            comparison["ART_selection_status_v4"],
+            margins=True
+        )
+    )
+
+    ################################
+    # Availability summary
+    ################################
+
+    summary = pd.DataFrame({
+
+        "Metric": [
+            "Total LOG_IDs",
+            "Usable LOG_IDs",
+            "No available predictors",
+            "Processing errors",
+            "Total available predictor values"
+        ],
+
+        "V3": [
+            len(comparison),
+
+            comparison[
+                "available_features_v3"
+            ].gt(0).sum(),
+
+            comparison[
+                "available_features_v3"
+            ].eq(0).sum(),
+
+            comparison[
+                "ART_selection_status_v3"
+            ].eq("Processing_error").sum(),
+
+            comparison[
+                "available_features_v3"
+            ].sum()
+        ],
+
+        "V4": [
+            len(comparison),
+
+            comparison[
+                "available_features_v4"
+            ].gt(0).sum(),
+
+            comparison[
+                "available_features_v4"
+            ].eq(0).sum(),
+
+            comparison[
+                "ART_selection_status_v4"
+            ].eq("Processing_error").sum(),
+
+            comparison[
+                "available_features_v4"
+            ].sum()
+        ]
+
+    })
+
+    summary["Difference"] = (
+        summary["V4"] - summary["V3"]
+    )
+
+    print("\nV3 versus V4 availability:")
+
+    print(
+        summary.to_string(index=False)
+    )
+
+    ################################
+    # Recovered and lost procedures
+    ################################
+
+    print(
+        f"\nRecovered LOG_IDs: "
+        f"{comparison['recovered'].sum()}"
+    )
+
+    print(
+        comparison.loc[
+            comparison["recovered"],
+            columns
+        ].round(3).to_string(index=False)
+    )
+
+    print(
+        f"\nLost LOG_IDs: "
+        f"{comparison['lost'].sum()}"
+    )
+
+    print(
+        comparison.loc[
+            comparison["lost"],
+            columns
+        ].round(3).to_string(index=False)
+    )
+
+    ################################
+    # Channel-specific coverage changes
+    ################################
+
+    print("\nChannel-specific coverage changes:")
+
+    print(
+
+        comparison[
+            [
+                "INVP1_coverage_change_pp",
+                "GE_ART_coverage_change_pp",
+                "coverage_change_pp"
+            ]
+        ].describe().round(3)
+
+    )
+
+    ################################
+    # Feature value agreement
+    ################################
+
+    same_channel = comparison.loc[
+
+        comparison["ART_selected_channel_v3"].notna()
+
+        & comparison["ART_selected_channel_v3"].eq(
+            comparison["ART_selected_channel_v4"]
+        )
+
+    ]
+
+    records = []
+
+    for feature in ART_FEATURES:
+
+        difference = (
+
+            same_channel[f"{feature}_v4"]
+
+            - same_channel[f"{feature}_v3"]
+
+        ).dropna()
+
+        records.append({
+
+            "feature": feature,
+            "comparable_LOG_IDs": len(difference),
+            "mean_change": difference.mean(),
+            "median_change": difference.median(),
+            "max_absolute_change": difference.abs().max()
+        })
+
+    print("\nFeature value comparison (same selected channel):")
+
+    print(
+        pd.DataFrame(records)
+        .round(4)
+        .to_string(index=False)
+    )
+
+    return comparison
+
+
+
+def test_ge_art_partial_cycle_retention():
+
+    from unittest.mock import patch
+
+    import mover_waveform_validation as wv
+
+    from waveform_decode import standardise_surgical_timestamps
+
+    ################################
+    # 1. Validation cohort
+    ################################
+
+    fail_ids = [
+        "032659bd2ae22186",
+        "0dd4ef896617aa58",
+        "18abdac79b497bf7",
+        "1bf1cd015fa7ac6c",
+        "3563cfadb75f60ad",
+        "3d04812db98cf947",
+        "72a579bc00553db1",
+        "7fcefd5ca7626f8e",
+        "803da2d92f477381",
+        "9983f83f0ddafe54",
+        "9f175e312933c73f",
+        "a085c1d851f00fc7",
+        "aa15b469b82d5e0e",
+        "b1260321a0096e45",
+        "b39d00ed6d6c52ef",
+        "c25bc784bc720663",
+        "c3a6d4612d09df2b",
+        "cb4acbf804392441",
+        "d6c3cbb7667a79c2",
+        "ec539739205b16cb"
+    ]
+
+    pass_ids = [
+        "4a174a0d5e629946",
+        "eb4713f5f37e901b",
+        "6170a928b2b5a9b3",
+        "d4bb139f08a8311d",
+        "530394011b96eb7d",
+        "39be5f283236073f",
+        "120e9d749240b279",
+        "f252537d1b78d3c0",
+        "0b08dfa7a06e5079",
+        "a57df6ec9e2b25b9",
+        "7f57f3f92c305be4",
+        "f73631d321f822b3",
+        "34fb57fb38f9bf46",
+        "bb2fa1beb4af945e",
+        "b191521efda8f629",
+        "b4832cace65ca6de",
+        "34478924fcc46247",
+        "914d52b107e7245f",
+        "105d2ec4f97a1150",
+        "e244f02f7aa9bcd8"
+    ]
+
+    cohort = pd.DataFrame({
+
+        "LOG_ID": fail_ids + pass_ids,
+
+        "group": (
+            ["Fail"] * len(fail_ids)
+            + ["Pass"] * len(pass_ids)
+        )
+    })
+
+    ################################
+    # 2. Load aligned inventory
+    ################################
+
+    df_aligned = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_aligned["LOG_ID"] = (
+        df_aligned["LOG_ID"].astype(str)
+    )
+
+    grouped = df_aligned.groupby("LOG_ID")
+
+    ################################
+    # 3. Reproduce previous SQA
+    ################################
+
+    updated_sqa = wv.assess_ge_art_fragment
+
+    def baseline_sqa(*args, **kwargs):
+
+        result = updated_sqa(*args, **kwargs)
+
+        # Reproduce the previous conservative policy:
+        # reject partially valid fragments entirely.
+        if result["status"] == "Accepted_partial":
+
+            result["status"] = "Rejected"
+            result["MAP"] = np.nan
+            result["MAP_method"] = None
+
+            result["rejection_reason"] = (
+                "Beat_quality_failure"
+            )
+
+        return result
+
+    ################################
+    # 4. Compare both methodologies
+    ################################
+
+    records = []
+    errors = []
+
+    for row in tqdm(
+        cohort.itertuples(index=False),
+        total=len(cohort),
+        desc="GE_ART partial cycle retention",
+        unit="procedure"
+    ):
+
+        try:
+
+            files = grouped.get_group(row.LOG_ID)
+
+            in_values = (
+                files["IN_OR_DTTM"]
+                .dropna()
+                .unique()
+            )
+
+            out_values = (
+                files["OUT_OR_DTTM"]
+                .dropna()
+                .unique()
+            )
+
+            if (
+                len(in_values) != 1
+                or len(out_values) != 1
+            ):
+
+                raise ValueError(
+                    "Inconsistent surgical timestamps"
+                )
+
+            boundaries = standardise_surgical_timestamps(
+                in_values[0],
+                out_values[0]
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            ################################
+            # Decode waveform only once
+            ################################
+
+            segments = wv.load_art_segments_for_screening(
+                files
+            )
+
+            segments = segments.loc[
+                segments["channel"] == "GE_ART"
+            ].copy()
+
+            if segments.empty:
+
+                raise ValueError("No GE_ART fragments")
+
+            ################################
+            # Previous conservative methodology
+            ################################
+
+            with patch.object(
+                wv,
+                "assess_ge_art_fragment",
+                baseline_sqa
+            ):
+
+                baseline, _, _ = (
+                    wv.extract_ge_art_map_intervals(
+                        segments,
+                        in_or=in_or,
+                        out_or=out_or,
+                        max_gap_sec=0.0,
+                        use_autocorrelation=False
+                    )
+                )
+
+            ################################
+            # Updated partial-cycle methodology
+            ################################
+
+            updated, _, _ = (
+                wv.extract_ge_art_map_intervals(
+                    segments,
+                    in_or=in_or,
+                    out_or=out_or,
+                    max_gap_sec=0.0,
+                    use_autocorrelation=False
+                )
+            )
+
+            baseline_sec = float(
+                baseline["duration_sec"].sum()
+            )
+
+            updated_sec = float(
+                updated["duration_sec"].sum()
+            )
+
+            partial = updated.loc[
+                updated["SQA_status"] == "Accepted_partial"
+            ]
+
+            partial_sec = float(
+                partial["duration_sec"].sum()
+            )
+
+            ################################
+            # Extract ART predictors
+            ################################
+
+            features_baseline = (
+                wv.extract_ge_art_interval_features(
+                    baseline,
+                    surgery_sec=surgery_sec
+                )
+            )
+
+            features_updated = (
+                wv.extract_ge_art_interval_features(
+                    updated,
+                    surgery_sec=surgery_sec
+                )
+            )
+
+            # Preserve the previous GE_ART policy:
+            # event-based predictors are not validated
+            # because of structural recording gaps.
+            event_features = [
+                "num_hypo_events_65",
+                "len_hypo_event_avg_65",
+                "num_hypo_events_55",
+                "len_hypo_event_avg_55"
+            ]
+
+            for feature in event_features:
+
+                features_baseline[feature] = np.nan
+                features_updated[feature] = np.nan
+
+            available_baseline = sum(
+                np.isfinite(value)
+                for value in features_baseline.values()
+            )
+
+            available_updated = sum(
+                np.isfinite(value)
+                for value in features_updated.values()
+            )
+
+            ################################
+            # Store comparison results
+            ################################
+
+            records.append({
+
+                "LOG_ID": row.LOG_ID,
+
+                "group": row.group,
+
+                "surgery_minutes": surgery_sec / 60,
+
+                "baseline_observed_sec": baseline_sec,
+
+                "updated_observed_sec": updated_sec,
+
+                "additional_observed_sec": (
+                    updated_sec - baseline_sec
+                ),
+
+                "baseline_coverage_pct": (
+                    100 * baseline_sec / surgery_sec
+                ),
+
+                "updated_coverage_pct": (
+                    100 * updated_sec / surgery_sec
+                ),
+
+                "coverage_gain_pp": (
+                    100
+                    * (updated_sec - baseline_sec)
+                    / surgery_sec
+                ),
+
+                "retained_partial_cycles": len(partial),
+
+                "partial_cycle_sec": partial_sec,
+
+                "baseline_pass": baseline_sec > 0,
+
+                "updated_pass": updated_sec > 0,
+
+                "recovered_LOG_ID": (
+                    baseline_sec == 0
+                    and updated_sec > 0
+                ),
+
+                "lost_LOG_ID": (
+                    baseline_sec > 0
+                    and updated_sec == 0
+                ),
+
+                "available_features_baseline": (
+                    available_baseline
+                ),
+
+                "available_features_updated": (
+                    available_updated
+                )
+            })
+
+        except Exception as e:
+
+            errors.append({
+
+                "LOG_ID": row.LOG_ID,
+
+                "error": str(e)
+            })
+
+    ################################
+    # 5. Individual comparison
+    ################################
+
+    result = pd.DataFrame(records)
+
+    if result.empty:
+
+        print("No completed procedures.")
+        print(pd.DataFrame(errors))
+
+        return result
+
+    print("\nIndividual GE_ART comparison:")
+
+    print(
+        result.round(3).to_string(index=False)
+    )
+
+    ################################
+    # 6. Summary
+    ################################
+
+    summary = result.groupby("group").agg(
+
+        LOG_IDs=("LOG_ID", "count"),
+
+        baseline_pass=("baseline_pass", "sum"),
+
+        updated_pass=("updated_pass", "sum"),
+
+        recovered_LOG_IDs=("recovered_LOG_ID", "sum"),
+
+        lost_LOG_IDs=("lost_LOG_ID", "sum"),
+
+        baseline_observed_sec=(
+            "baseline_observed_sec", "sum"
+        ),
+
+        updated_observed_sec=(
+            "updated_observed_sec", "sum"
+        ),
+
+        additional_observed_sec=(
+            "additional_observed_sec", "sum"
+        ),
+
+        retained_partial_cycles=(
+            "retained_partial_cycles", "sum"
+        ),
+
+        partial_cycle_sec=("partial_cycle_sec", "sum"),
+
+        coverage_gain_median_pp=(
+            "coverage_gain_pp", "median"
+        ),
+
+        coverage_gain_max_pp=(
+            "coverage_gain_pp", "max"
+        )
+    )
+
+    print("\nGE_ART partial cycle retention summary:")
+
+    print(
+        summary.T.round(3).to_string()
+    )
+
+    ################################
+    # 7. Feature availability
+    ################################
+
+    print("\nAvailable predictors comparison:")
+
+    print(
+        result.groupby("group")[
+            [
+                "available_features_baseline",
+                "available_features_updated"
+            ]
+        ].sum().to_string()
+    )
+
+    ################################
+    # 8. Check for unexpected coverage loss
+    ################################
+
+    coverage_loss = result.loc[
+        result["additional_observed_sec"] < -1e-6
+    ]
+
+    print("\nLOG_IDs with reduced MAP coverage:")
+
+    if coverage_loss.empty:
+
+        print("None")
+
+    else:
+
+        print(
+            coverage_loss.round(3)
+            .to_string(index=False)
+        )
+
+    print(f"\nCompleted: {len(result)}")
+    print(f"Errors: {len(errors)}")
+
+    if errors:
+
+        print(
+            pd.DataFrame(errors)
+            .to_string(index=False)
+        )
+
+    return result
+
+
+
+
+def plot_rejected_ge_art_full_surgery():
+
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+
+    import mover_waveform_validation as wv
+
+    from waveform_decode import standardise_surgical_timestamps
+
+    ################################
+    # 1. Select rejected procedures
+    ################################
+
+    log_ids = [
+        "0dd4ef896617aa58",
+        "803da2d92f477381",
+        "9f175e312933c73f"
+    ]
+
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+    OUTPUT_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "GE_ART_full_surgery_rejected"
+    )
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    ################################
+    # 2. Load aligned inventory
+    ################################
+
+    df_aligned = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_aligned["LOG_ID"] = (
+        df_aligned["LOG_ID"].astype(str)
+    )
+
+    ################################
+    # SQA colours
+    ################################
+
+    colours = {
+
+        "Near_zero": "#808080",
+
+        "Pressure_plausibility": "#d62728",
+
+        "Suspected_saturation": "#9467bd",
+
+        "Beat_quality_failure": "#ff7f0e",
+
+        "Fragment_quality_failure": "#8c564b",
+
+        "Flatline": "#17becf",
+
+        "Digital_sentinel": "#111111",
+
+        "Nonfinite_pressure": "#e377c2",
+
+        "Accepted_complete": "#2ca02c",
+
+        "Accepted_incomplete": "#66aa55",
+
+        "Accepted_partial": "#bcbd22",
+
+        "Boundary_fragment": "#aaaaaa"
+    }
+
+    ################################
+    # 3. Process selected procedures
+    ################################
+
+    for log_id in tqdm(
+        log_ids,
+        desc="GE_ART full surgery inspection"
+    ):
+
+        try:
+
+            files = df_aligned.loc[
+                df_aligned["LOG_ID"] == log_id
+            ].copy()
+
+            if files.empty:
+
+                print(f"No recording: {log_id}")
+
+                continue
+
+            in_values = (
+                files["IN_OR_DTTM"]
+                .dropna()
+                .unique()
+            )
+
+            out_values = (
+                files["OUT_OR_DTTM"]
+                .dropna()
+                .unique()
+            )
+
+            if (
+                len(in_values) != 1
+                or len(out_values) != 1
+            ):
+
+                raise ValueError(
+                    "Inconsistent surgical timestamps"
+                )
+
+            boundaries = (
+                standardise_surgical_timestamps(
+                    in_values[0],
+                    out_values[0]
+                )
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+
+            surgery_sec = boundaries["surgery_sec"]
+
+            ################################
+            # 4. Decode original waveform
+            ################################
+
+            segments = (
+                wv.load_art_segments_for_screening(
+                    files
+                )
+            )
+
+            segments = segments.loc[
+                segments["channel"] == "GE_ART"
+            ].sort_values("timestamp")
+
+            if segments.empty:
+
+                print(f"No GE_ART waveform: {log_id}")
+
+                continue
+
+            records = []
+
+            ################################
+            # 5. Evaluate every fragment
+            ################################
+
+            for row in segments.itertuples(
+                index=False
+            ):
+
+                fs = float(row.sample_rate_hz)
+
+                raw = np.asarray(
+                    row.raw_values,
+                    dtype=float
+                )
+
+                if (
+                    len(raw) == 0
+                    or not np.isfinite(fs)
+                    or fs <= 0
+                ):
+
+                    continue
+
+                start = pd.Timestamp(row.timestamp)
+
+                end = start + pd.Timedelta(
+                    seconds=len(raw) / fs
+                )
+
+                ################################
+                # Exclude outside-surgery waveform
+                ################################
+
+                if end <= in_or or start >= out_or:
+                    continue
+
+                pressure = (
+                    raw * row.gain_corrected
+                    + row.offset
+                )
+
+                ################################
+                # Apply existing GE_ART SQA
+                ################################
+
+                if start < in_or or end > out_or:
+
+                    reason = "Boundary_fragment"
+
+                else:
+
+                    quality = (
+                        wv.assess_ge_art_fragment(
+                            raw=raw,
+                            fs=fs,
+                            gain=row.gain_corrected,
+                            offset=row.offset,
+                            use_autocorrelation=False
+                        )
+                    )
+
+                    if quality["status"] == "Rejected":
+
+                        reason = quality[
+                            "rejection_reason"
+                        ]
+
+                    else:
+
+                        reason = quality["status"]
+
+                ################################
+                # Clip waveform to surgical duration
+                ################################
+
+                sample_offsets = (
+                    np.arange(len(pressure)) / fs
+                )
+
+                sample_times = (
+                    start
+                    + pd.to_timedelta(
+                        sample_offsets,
+                        unit="s"
+                    )
+                )
+
+                inside = (
+                    (sample_times >= in_or)
+                    & (sample_times < out_or)
+                )
+
+                pressure_inside = pressure[inside]
+
+                if len(pressure_inside) == 0:
+                    continue
+
+                finite = np.isfinite(
+                    pressure_inside
+                )
+
+                if not finite.any():
+                    continue
+
+                valid = pressure_inside[finite]
+
+                clipped_start = max(start, in_or)
+
+                clipped_end = min(end, out_or)
+
+                midpoint = (
+                    clipped_start
+                    + (clipped_end - clipped_start) / 2
+                )
+
+                records.append({
+
+                    "start": clipped_start,
+
+                    "end": clipped_end,
+
+                    "midpoint": midpoint,
+
+                    "duration_sec": (
+                        clipped_end - clipped_start
+                    ).total_seconds(),
+
+                    "minimum_pressure": np.min(valid),
+
+                    "maximum_pressure": np.max(valid),
+
+                    "mean_pressure": np.mean(valid),
+
+                    "reason": reason,
+
+                    "original_start": start,
+
+                    "sampling_rate": fs,
+
+                    "pressure": pressure
+                })
+
+            df_plot = pd.DataFrame(records)
+
+            if df_plot.empty:
+
+                print(
+                    f"No finite intraoperative "
+                    f"waveform: {log_id}"
+                )
+
+                continue
+
+            ################################
+            # 6. Print rejection summary
+            ################################
+
+            summary = (
+                df_plot.groupby("reason")
+                .agg(
+                    fragments=("reason", "size"),
+
+                    duration_sec=(
+                        "duration_sec", "sum"
+                    ),
+
+                    median_mean_pressure=(
+                        "mean_pressure", "median"
+                    ),
+
+                    median_min_pressure=(
+                        "minimum_pressure", "median"
+                    ),
+
+                    median_max_pressure=(
+                        "maximum_pressure", "median"
+                    )
+                )
+                .sort_values(
+                    "fragments",
+                    ascending=False
+                )
+            )
+
+            summary["fragment_pct"] = (
+                100
+                * summary["fragments"]
+                / summary["fragments"].sum()
+            )
+
+            print(f"\nLOG_ID: {log_id}")
+
+            print(
+                "IN_OR_DTTM: ",
+                in_or.tz_convert(LOCAL_TZ)
+            )
+
+            print(
+                "OUT_OR_DTTM:",
+                out_or.tz_convert(LOCAL_TZ)
+            )
+
+            print(
+                f"Surgical duration: "
+                f"{surgery_sec / 60:.2f} min"
+            )
+
+            print("\nFragment SQA summary:")
+
+            print(
+                summary.round(3).to_string()
+            )
+
+            ################################
+            # 7. Prepare full-surgery plot
+            ################################
+
+            fig, axes = plt.subplots(
+                3,
+                1,
+                figsize=(19, 12),
+                gridspec_kw={
+                    "height_ratios": [1.4, 1, 1]
+                }
+            )
+
+            ################################
+            # Panel A: Entire waveform envelope
+            ################################
+
+            for reason, group in df_plot.groupby(
+                "reason"
+            ):
+
+                colour = colours.get(
+                    reason,
+                    "#555555"
+                )
+
+                x = mdates.date2num(
+                    group["midpoint"]
+                    .dt.to_pydatetime()
+                )
+
+                axes[0].vlines(
+                    x,
+                    group["minimum_pressure"],
+                    group["maximum_pressure"],
+                    color=(
+                        "d62728"
+                        if channel == "GE_ART"
+                        else "#1f77b4"
+                    ),
+                    linewidth=0.5,
+                    alpha=0.65
+
+                )
+
+            axes[0].set_title(
+                "A. Entire intraoperative waveform "
+                "— fragment pressure envelope"
+            )
+
+            axes[0].set_ylabel(
+                "Pressure (mmHg)"
+            )
+
+            ################################
+            # Panel B: Fragment mean pressure
+            ################################
+
+            for reason, group in df_plot.groupby(
+                "reason"
+            ):
+
+                colour = colours.get(
+                    reason,
+                    "#555555"
+                )
+
+                axes[1].scatter(
+
+                    group["midpoint"],
+
+                    group["mean_pressure"],
+
+                    s=2,
+
+                    color=colour,
+
+                    alpha=0.7
+                )
+
+            axes[1].set_title(
+                "B. Calibrated fragment mean pressure"
+            )
+
+            axes[1].set_ylabel(
+                "Mean pressure (mmHg)"
+            )
+
+            axes[1].axhline(
+                30,
+                color="orange",
+                linestyle="--",
+                linewidth=1.2
+            )
+
+            axes[1].axhline(
+                200,
+                color="orange",
+                linestyle="--",
+                linewidth=1.2
+            )
+
+            ################################
+            # 8. Select representative rejected window
+            ################################
+
+            rejected = df_plot.loc[
+                ~df_plot["reason"]
+                .str.startswith("Accepted")
+                & df_plot["reason"].ne(
+                    "Boundary_fragment"
+                )
+            ]
+
+            if rejected.empty:
+
+                representative = df_plot.iloc[
+                    len(df_plot) // 2
+                ]
+
+            else:
+
+                dominant_reason = (
+                    rejected["reason"]
+                    .value_counts()
+                    .idxmax()
+                )
+
+                dominant = rejected.loc[
+                    rejected["reason"] == dominant_reason
+                ]
+
+                representative = dominant.iloc[
+                    len(dominant) // 2
+                ]
+
+            centre = representative["midpoint"]
+
+            window_start = max(
+                in_or,
+                centre - pd.Timedelta(seconds=5)
+            )
+
+            window_end = min(
+                out_or,
+                window_start + pd.Timedelta(seconds=10)
+            )
+
+            ################################
+            # Panel C: Original waveform samples
+            ################################
+
+            window = df_plot.loc[
+                (df_plot["end"] > window_start)
+                & (df_plot["start"] < window_end)
+            ]
+
+            for fragment in window.itertuples(
+                index=False
+            ):
+
+                pressure = fragment.pressure
+
+                sample_offsets = (
+                    np.arange(len(pressure))
+                    / fragment.sampling_rate
+                )
+
+                timestamps = (
+                    fragment.original_start
+                    + pd.to_timedelta(
+                        sample_offsets,
+                        unit="s"
+                    )
+                )
+
+                inside = (
+                    (timestamps >= window_start)
+                    & (timestamps < window_end)
+                )
+
+                # Plot fragments separately.
+                # Never connect across recording gaps.
+
+                axes[2].plot(
+
+                    timestamps[inside],
+
+                    pressure[inside],
+
+                    color=colours.get(
+                        fragment.reason,
+                        "#555555"
+                    ),
+
+                    linewidth=1
+                )
+
+            axes[2].set_title(
+                "C. Representative 10-second "
+                "original calibrated waveform"
+                f" | {representative['reason']}"
+            )
+
+            axes[2].set_ylabel(
+                "Pressure (mmHg)"
+            )
+
+            ################################
+            # 9. Format actual surgical timestamps
+            ################################
+
+            for ax in axes[:2]:
+
+                ax.set_xlim(
+                    in_or,
+                    out_or
+                )
+
+                ax.xaxis.set_major_locator(
+                    mdates.AutoDateLocator(
+                        minticks=5,
+                        maxticks=12,
+                        tz=LOCAL_TZ
+                    )
+                )
+
+                ax.xaxis.set_major_formatter(
+                    mdates.DateFormatter(
+                        "%d %b\n%H:%M",
+                        tz=LOCAL_TZ
+                    )
+                )
+
+            axes[2].set_xlim(
+                window_start,
+                window_end
+            )
+
+            axes[2].xaxis.set_major_locator(
+                mdates.SecondLocator(
+                    interval=2,
+                    tz=LOCAL_TZ
+                )
+            )
+
+            axes[2].xaxis.set_major_formatter(
+                mdates.DateFormatter(
+                    "%H:%M:%S",
+                    tz=LOCAL_TZ
+                )
+            )
+
+            for ax in axes:
+
+                ax.set_xlabel(
+                    "Actual surgical time (MOVER local time)"
+                )
+
+                ax.axhline(
+                    0,
+                    color="black",
+                    linestyle=":",
+                    linewidth=0.8
+                )
+
+                ax.grid(
+                    True,
+                    alpha=0.2
+                )
+
+            axes[0].legend(
+                loc="upper right",
+                fontsize=9
+            )
+
+            ################################
+            # 10. Plot title
+            ################################
+
+            in_local = in_or.tz_convert(LOCAL_TZ)
+
+            out_local = out_or.tz_convert(LOCAL_TZ)
+
+            fig.suptitle(
+
+                f"GE_ART full surgery inspection | {log_id}\n"
+                f"IN_OR: {in_local:%Y-%m-%d %H:%M:%S} | "
+                f"OUT_OR: {out_local:%Y-%m-%d %H:%M:%S} | "
+                f"Duration: {surgery_sec / 60:.1f} min",
+
+                fontsize=15
+            )
+
+            fig.tight_layout(
+                rect=[0, 0, 1, 0.94]
+            )
+
+            ################################
+            # 11. Export PNG
+            ################################
+
+            output_file = (
+                OUTPUT_DIR
+                / f"{log_id}_GE_ART_full_surgery.png"
+            )
+
+            fig.savefig(
+                output_file,
+                dpi=180,
+                bbox_inches="tight"
+            )
+
+            plt.close(fig)
+
+            print(f"\nExported: {output_file}")
+
+        except Exception as e:
+
+            print(
+                f"\nERROR: {log_id}: "
+                f"{type(e).__name__}: {e}"
+            )
+
+    print(f"\nOutput directory: {OUTPUT_DIR}")
+
+
+def plot_art_dual_channel_investigation():
+
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+
+    import mover_waveform_validation as wv
+
+    from waveform_decode import standardise_surgical_timestamps
+
+    ################################
+    # 1. Configuration
+    ################################
+
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+    OUTPUT_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ART_dual_channel_investigation"
+    )
+
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    ################################
+    # 2. Validation cohort
+    ################################
+
+    groups = {
+
+        "A_GE_ART_fail_INVP1_unavailable": [
+
+            "0dd4ef896617aa58",
+            "803da2d92f477381",
+            "9f175e312933c73f"
+        ],
+
+        "B_GE_ART_fail_INVP1_pass": [
+
+            "8d447311e11c053a",
+            "2217717bda34ae5b",
+            "149cd2e4da33d825"
+        ],
+
+        "C_both_channels_fail": [
+
+            "729126afa36eb32e",
+            "e4f8752e7e0a481d",
+            "f7334e76b472cbea"
+        ]
+    }
+
+    cohort = [
+
+        (group, log_id)
+
+        for group, log_ids in groups.items()
+        for log_id in log_ids
+    ]
+
+    ################################
+    # Channel and SQA colours
+    ################################
+
+    colours = {
+
+        "Near_zero": "#808080",
+
+        "Pressure_plausibility": "#d62728",
+
+        "Suspected_saturation": "#9467bd",
+
+        "Beat_quality_failure": "#ff7f0e",
+
+        "Fragment_quality_failure": "#8c564b",
+
+        "Flatline": "#17becf",
+
+        "Digital_sentinel": "#111111",
+
+        "Nonfinite_pressure": "#e377c2",
+
+        "Accepted_complete": "#2ca02c",
+
+        "Accepted_incomplete": "#66aa55",
+
+        "Accepted_partial": "#bcbd22",
+
+        "Boundary_fragment": "#aaaaaa",
+
+        "Original_INVP1": "#1f77b4"
+    }
+
+    ################################
+    # 3. Load aligned inventory
+    ################################
+
+    df_aligned = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_aligned["LOG_ID"] = (
+        df_aligned["LOG_ID"].astype(str)
+    )
+
+    ################################
+    # 4. Load previous ART results
+    ################################
+
+    registry_path = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ART_final_v3"
+        / "ART_features.csv"
+    )
+
+    registry = pd.read_csv(
+        registry_path,
+        dtype={"LOG_ID": str}
+    ).set_index("LOG_ID")
+
+    ################################
+    # 5. Prepare waveform fragments
+    ################################
+
+    def prepare_channel(
+        segments,
+        channel,
+        in_or,
+        out_or
+    ):
+
+        records = []
+
+        subset = segments.loc[
+            segments["channel"] == channel
+        ].sort_values("timestamp")
+
+        for row in subset.itertuples(
+            index=False
+        ):
+
+            fs = float(row.sample_rate_hz)
+
+            raw = np.asarray(
+                row.raw_values,
+                dtype=float
+            )
+
+            if (
+                len(raw) == 0
+                or not np.isfinite(fs)
+                or fs <= 0
+            ):
+
+                continue
+
+            start = pd.Timestamp(row.timestamp)
+
+            end = start + pd.Timedelta(
+                seconds=len(raw) / fs
+            )
+
+            ################################
+            # Exclude outside-surgery fragments
+            ################################
+
+            if end <= in_or or start >= out_or:
+                continue
+
+            ################################
+            # Calibrate original digital values
+            ################################
+
+            pressure = (
+                raw * row.gain_corrected
+                + row.offset
+            )
+
+            ################################
+            # Treat digital missing-value
+            # sentinels as missing
+            ################################
+
+            pressure = np.asarray(
+                pressure,
+                dtype=float
+            )
+
+            pressure[
+                np.isin(
+                    raw,
+                    [-32767, -32768]
+                )
+            ] = np.nan
+
+            ################################
+            # Determine GE_ART SQA condition
+            ################################
+
+            if channel == "GE_ART":
+
+                if start < in_or or end > out_or:
+
+                    reason = "Boundary_fragment"
+
+                else:
+
+                    quality = (
+                        wv.assess_ge_art_fragment(
+                            raw=raw,
+                            fs=fs,
+                            gain=row.gain_corrected,
+                            offset=row.offset,
+                            use_autocorrelation=False
+                        )
+                    )
+
+                    if quality["status"] == "Rejected":
+
+                        reason = quality[
+                            "rejection_reason"
+                        ]
+
+                    else:
+
+                        reason = quality["status"]
+
+            else:
+
+                # INVP1 is shown before beat-level SQA.
+                reason = "Original_INVP1"
+
+            ################################
+            # Restrict to intraoperative samples
+            ################################
+
+            lower = max(
+
+                0,
+
+                int(np.ceil(
+                    (in_or - start).total_seconds()
+                    * fs
+                ))
+            )
+
+            upper = min(
+
+                len(pressure),
+
+                int(np.ceil(
+                    (out_or - start).total_seconds()
+                    * fs
+                ))
+            )
+
+            if upper <= lower:
+                continue
+
+            inside = pressure[lower:upper]
+
+            finite = np.isfinite(inside)
+
+            clipped_start = (
+                start + pd.Timedelta(
+                    seconds=lower / fs
+                )
+            )
+
+            clipped_end = min(
+
+                out_or,
+
+                start + pd.Timedelta(
+                    seconds=upper / fs
+                )
+            )
+
+            midpoint = (
+                clipped_start
+                + (clipped_end - clipped_start) / 2
+            )
+
+            if finite.any():
+
+                minimum = np.min(inside[finite])
+                maximum = np.max(inside[finite])
+                mean = np.mean(inside[finite])
+
+            else:
+
+                minimum = np.nan
+                maximum = np.nan
+                mean = np.nan
+
+            records.append({
+
+                "start": clipped_start,
+
+                "end": clipped_end,
+
+                "midpoint": midpoint,
+
+                "original_start": start,
+
+                "minimum": minimum,
+
+                "maximum": maximum,
+
+                "mean": mean,
+
+                "sampling_rate": fs,
+
+                "reason": reason,
+
+                "finite_samples": int(finite.sum()),
+
+                "total_samples": len(inside),
+
+                "pressure": pressure
+            })
+
+        return pd.DataFrame(records)
+
+    ################################
+    # 6. Select simultaneous zoom window
+    ################################
+
+    def select_zoom_window(
+        ge_art,
+        invp1,
+        in_or,
+        out_or
+    ):
+
+        if ge_art.empty:
+
+            centre = (
+                in_or + (out_or - in_or) / 2
+            )
+
+            return (
+
+                max(
+                    in_or,
+                    centre - pd.Timedelta(seconds=5)
+                ),
+
+                min(
+                    out_or,
+                    centre + pd.Timedelta(seconds=5)
+                ),
+
+                False
+            )
+
+        ge_valid = ge_art.loc[
+            ge_art["finite_samples"] > 0
+        ].copy()
+
+        if ge_valid.empty:
+            ge_valid = ge_art.copy()
+
+        ################################
+        # Prefer rejected GE_ART fragments
+        ################################
+
+        rejected = ge_valid.loc[
+            ~ge_valid["reason"]
+            .str.startswith("Accepted")
+        ]
+
+        if not rejected.empty:
+            ge_valid = rejected.copy()
+
+        centre = ge_valid.iloc[
+            len(ge_valid) // 2
+        ]["midpoint"]
+
+        overlap_found = False
+
+        ################################
+        # Find overlapping fragments
+        ################################
+
+        if not invp1.empty:
+
+            inv_valid = invp1.loc[
+                invp1["finite_samples"] > 0
+            ].copy()
+
+            plausible = inv_valid.loc[
+
+                inv_valid["mean"].between(30, 200)
+
+                & (inv_valid["minimum"] >= 0)
+
+                & (inv_valid["maximum"] <= 300)
+            ]
+
+            if not plausible.empty:
+                inv_valid = plausible.copy()
+
+            if not inv_valid.empty:
+
+                left = ge_valid[
+
+                    [
+                        "midpoint",
+                        "start",
+                        "end"
+                    ]
+
+                ].copy()
+
+                right = inv_valid[
+
+                    [
+                        "midpoint",
+                        "start",
+                        "end"
+                    ]
+
+                ].copy()
+
+                ################################
+                # Standardise timestamp precision
+                ################################
+
+                for column in [
+                    "midpoint",
+                    "start",
+                    "end"
+                ]:
+
+                    left[column] = pd.to_datetime(
+                        left[column],
+                        utc=True
+                    ).astype("datetime64[ns, UTC]")
+
+                    right[column] = pd.to_datetime(
+                        right[column],
+                        utc=True
+                    ).astype("datetime64[ns, UTC]")
+
+                left = left.sort_values(
+                    "midpoint"
+                )
+
+                right = right.sort_values(
+                    "midpoint"
+                )
+
+                ################################
+                # Match timestamps
+                ################################
+
+                matched = pd.merge_asof(
+
+                    left,
+
+                    right,
+
+                    on="midpoint",
+
+                    direction="nearest",
+
+                    tolerance=pd.Timedelta(
+                        seconds=2
+                    ),
+
+                    suffixes=(
+                        "_GE_ART",
+                        "_INVP1"
+                    )
+                )
+
+                matched = matched.dropna(
+                    subset=[
+                        "start_INVP1",
+                        "end_INVP1"
+                    ]
+                )
+
+                ################################
+                # Confirm actual temporal overlap
+                ################################
+
+                overlap = matched.loc[
+
+                    (
+                        matched["start_GE_ART"]
+                        < matched["end_INVP1"]
+                    )
+
+                    & (
+
+                        matched["start_INVP1"]
+                        < matched["end_GE_ART"]
+                    )
+                ]
+
+                if not overlap.empty:
+
+                    selected = overlap.iloc[
+                        len(overlap) // 2
+                    ]
+
+                    overlap_start = max(
+
+                        selected["start_GE_ART"],
+
+                        selected["start_INVP1"]
+                    )
+
+                    overlap_end = min(
+
+                        selected["end_GE_ART"],
+
+                        selected["end_INVP1"]
+                    )
+
+                    centre = (
+
+                        overlap_start
+
+                        + (
+                            overlap_end
+                            - overlap_start
+                        ) / 2
+                    )
+
+                    overlap_found = True
+
+        ################################
+        # Define common 10-second window
+        ################################
+
+        window_start = max(
+
+            in_or,
+
+            centre - pd.Timedelta(seconds=5)
+        )
+
+        window_end = min(
+
+            out_or,
+
+            window_start
+            + pd.Timedelta(seconds=10)
+        )
+
+        return (
+
+            window_start,
+
+            window_end,
+
+            overlap_found
+        )
+
+        ################################
+        # Prefer rejected GE_ART fragments
+        ################################
+
+        rejected = ge_valid.loc[
+            ~ge_valid["reason"]
+            .str.startswith("Accepted")
+        ]
+
+        if not rejected.empty:
+            ge_valid = rejected.copy()
+
+        centre = ge_valid.iloc[
+            len(ge_valid) // 2
+        ]["midpoint"]
+
+        overlap_found = False
+
+        ################################
+        # Find temporally overlapping fragments
+        ################################
+
+        if not invp1.empty:
+
+            inv_valid = invp1.loc[
+                invp1["finite_samples"] > 0
+            ].copy()
+
+            # Prefer a physiologically plausible
+            # pressure range for visual comparison.
+            # This is not a substitute for jSQI.
+            plausible = inv_valid.loc[
+
+                inv_valid["mean"].between(30, 200)
+
+                & (inv_valid["minimum"] >= 0)
+
+                & (inv_valid["maximum"] <= 300)
+            ]
+
+            if not plausible.empty:
+                inv_valid = plausible.copy()
+
+            if not inv_valid.empty:
+
+                left = ge_valid[
+
+                    [
+                        "midpoint",
+                        "start",
+                        "end"
+                    ]
+
+                ].sort_values("midpoint")
+
+                right = inv_valid[
+
+                    [
+                        "midpoint",
+                        "start",
+                        "end"
+                    ]
+
+                ].sort_values("midpoint")
+
+                matched = pd.merge_asof(
+
+                    left,
+
+                    right,
+
+                    on="midpoint",
+
+                    direction="nearest",
+
+                    tolerance=pd.Timedelta(
+                        seconds=2
+                    ),
+
+                    suffixes=("_GE_ART", "_INVP1")
+                )
+
+                matched = matched.dropna(
+                    subset=[
+                        "start_INVP1",
+                        "end_INVP1"
+                    ]
+                )
+
+                overlap = matched.loc[
+
+                    (
+                        matched["start_GE_ART"]
+                        < matched["end_INVP1"]
+                    )
+
+                    & (
+
+                        matched["start_INVP1"]
+                        < matched["end_GE_ART"]
+                    )
+                ]
+
+                if not overlap.empty:
+
+                    selected = overlap.iloc[
+                        len(overlap) // 2
+                    ]
+
+                    overlap_start = max(
+
+                        selected["start_GE_ART"],
+
+                        selected["start_INVP1"]
+                    )
+
+                    overlap_end = min(
+
+                        selected["end_GE_ART"],
+
+                        selected["end_INVP1"]
+                    )
+
+                    centre = (
+
+                        overlap_start
+
+                        + (
+                            overlap_end
+                            - overlap_start
+                        ) / 2
+                    )
+
+                    overlap_found = True
+
+        window_start = max(
+
+            in_or,
+
+            centre - pd.Timedelta(seconds=5)
+        )
+
+        window_end = min(
+
+            out_or,
+
+            window_start + pd.Timedelta(seconds=10)
+        )
+
+        return (
+            window_start,
+            window_end,
+            overlap_found
+        )
+
+    ################################
+    # 7. Plot a single channel
+    ################################
+    def plot_channel(
+        axes,
+        data,
+        channel,
+        in_or,
+        out_or,
+        window_start,
+        window_end
+    ):
+
+        ################################
+        # 1. Channel colour
+        ################################
+
+        CHANNEL_COLOUR = (
+            "#d62728"
+            if channel == "GE_ART"
+            else "#1f77b4"
+        )
+
+        pressure_min = np.nan
+        pressure_max = np.nan
+
+        ################################
+        # 2. Handle unavailable channels
+        ################################
+
+        if data.empty:
+
+            for ax in axes:
+
+                ax.text(
+                    0.5,
+                    0.5,
+                    f"{channel} not available",
+                    ha="center",
+                    va="center",
+                    transform=ax.transAxes,
+                    fontsize=13
+                )
+
+        else:
+
+            finite_data = data.loc[
+                data["finite_samples"] > 0
+            ]
+
+            if finite_data.empty:
+
+                for ax in axes:
+
+                    ax.text(
+                        0.5,
+                        0.5,
+                        "Recorded samples contain "
+                        "no finite pressure",
+                        ha="center",
+                        va="center",
+                        transform=ax.transAxes,
+                        fontsize=12
+                    )
+
+            else:
+
+                ################################
+                # 3. Entire surgery pressure range
+                ################################
+
+                pressure_min = float(
+                    finite_data["minimum"].min()
+                )
+
+                pressure_max = float(
+                    finite_data["maximum"].max()
+                )
+
+                print(
+                    f"{channel} full-surgery pressure "
+                    f"range: {pressure_min:.3f} "
+                    f"to {pressure_max:.3f} mmHg"
+                )
+
+                ################################
+                # 4. Entire surgery waveform envelope
+                ################################
+
+                x = mdates.date2num(
+                    finite_data["midpoint"]
+                    .dt.to_pydatetime()
+                )
+
+                axes[0].vlines(
+
+                    x,
+
+                    finite_data["minimum"],
+
+                    finite_data["maximum"],
+
+                    color=CHANNEL_COLOUR,
+
+                    linewidth=0.5,
+
+                    alpha=1.0
+                )
+
+                ################################
+                # 5. Fragment mean pressure
+                ################################
+
+                axes[1].scatter(
+
+                    finite_data["midpoint"],
+
+                    finite_data["mean"],
+
+                    color=CHANNEL_COLOUR,
+
+                    s=2,
+
+                    alpha=1.0
+                )
+
+                ################################
+                # 6. Original waveform zoom
+                ################################
+
+                window = data.loc[
+
+                    (data["end"] > window_start)
+
+                    & (data["start"] < window_end)
+                ]
+
+                finite_window = False
+
+                for fragment in window.itertuples(
+                    index=False
+                ):
+
+                    pressure = fragment.pressure
+
+                    offsets = (
+
+                        np.arange(len(pressure))
+
+                        / fragment.sampling_rate
+                    )
+
+                    timestamps = (
+
+                        fragment.original_start
+
+                        + pd.to_timedelta(
+                            offsets,
+                            unit="s"
+                        )
+                    )
+
+                    inside = (
+
+                        (timestamps >= window_start)
+
+                        & (timestamps < window_end)
+                    )
+
+                    if not inside.any():
+                        continue
+
+                    if np.isfinite(
+                        pressure[inside]
+                    ).any():
+
+                        finite_window = True
+
+                    axes[2].plot(
+
+                        timestamps[inside],
+
+                        pressure[inside],
+
+                        color=CHANNEL_COLOUR,
+
+                        linewidth=1,
+
+                        alpha=1.0
+                    )
+
+                if not finite_window:
+
+                    axes[2].text(
+
+                        0.5,
+                        0.5,
+
+                        "No finite waveform "
+                        "in this time window",
+
+                        ha="center",
+
+                        va="center",
+
+                        transform=axes[2].transAxes
+                    )
+
+        ################################
+        # 7. Titles
+        ################################
+
+        if (
+            np.isfinite(pressure_min)
+            and np.isfinite(pressure_max)
+        ):
+
+            axes[0].set_title(
+
+                f"{channel} | Entire surgery waveform envelope\n"
+
+                f"Range: {pressure_min:.1f} "
+                f"to {pressure_max:.1f} mmHg"
+            )
+
+        else:
+
+            axes[0].set_title(
+                f"{channel} | Entire surgery waveform envelope"
+            )
+
+        axes[1].set_title(
+            f"{channel} | Fragment mean pressure"
+        )
+
+        axes[2].set_title(
+            f"{channel} | Original digital samples "
+            "converted to mmHg"
+        )
+
+        ################################
+        # 8. Axis labels
+        ################################
+
+        axes[0].set_ylabel(
+            "Pressure (mmHg)"
+        )
+
+        axes[1].set_ylabel(
+            "Mean pressure (mmHg)"
+        )
+
+        axes[2].set_ylabel(
+            "Pressure (mmHg)"
+        )
+
+        ################################
+        # 9. Pressure reference thresholds
+        ################################
+
+        if np.isfinite(pressure_min):
+
+            axes[1].axhline(
+                30,
+                color="orange",
+                linestyle="--",
+                linewidth=1
+            )
+
+            axes[1].axhline(
+                200,
+                color="orange",
+                linestyle="--",
+                linewidth=1
+            )
+
+        ################################
+        # 10. Actual surgical timestamps
+        ################################
+
+        for ax in axes[:2]:
+
+            ax.set_xlim(
+                in_or,
+                out_or
+            )
+
+            ax.xaxis.set_major_locator(
+
+                mdates.AutoDateLocator(
+
+                    minticks=5,
+
+                    maxticks=10,
+
+                    tz=LOCAL_TZ
+                )
+            )
+
+            ax.xaxis.set_major_formatter(
+
+                mdates.DateFormatter(
+
+                    "%d %b\n%H:%M",
+
+                    tz=LOCAL_TZ
+                )
+            )
+
+        axes[2].set_xlim(
+            window_start,
+            window_end
+        )
+
+        axes[2].xaxis.set_major_locator(
+
+            mdates.SecondLocator(
+
+                interval=2,
+
+                tz=LOCAL_TZ
+            )
+        )
+
+        axes[2].xaxis.set_major_formatter(
+
+            mdates.DateFormatter(
+
+                "%H:%M:%S",
+
+                tz=LOCAL_TZ
+            )
+        )
+
+        for ax in axes:
+
+            ax.set_xlabel(
+                "Actual surgical time"
+            )
+
+            if np.isfinite(pressure_min):
+
+                ax.axhline(
+
+                    0,
+
+                    color="black",
+
+                    linestyle=":",
+
+                    linewidth=0.8
+                )
+
+            ax.grid(
+                True,
+                alpha=0.2
+            )
+
+        ################################
+        # 11. Explicit y-axis limits
+        ################################
+
+        if (
+            np.isfinite(pressure_min)
+            and np.isfinite(pressure_max)
+        ):
+
+            lower = min(
+                pressure_min,
+                0.0
+            )
+
+            upper = max(
+                pressure_max,
+                0.0
+            )
+
+            margin = max(
+                1.0,
+                0.05 * (upper - lower)
+            )
+
+            axes[0].set_ylim(
+
+                lower - margin,
+
+                upper + margin
+            )
+
+        else:
+
+            axes[0].set_ylim(-1, 1)
+
+    ################################
+    # 8. Process all nine procedures
+    ################################
+
+    completed = 0
+
+    errors = []
+
+    for group, log_id in tqdm(
+
+        cohort,
+
+        desc="ART dual-channel investigation",
+
+        unit="procedure"
+    ):
+
+        try:
+
+            files = df_aligned.loc[
+                df_aligned["LOG_ID"] == log_id
+            ]
+
+            if files.empty:
+
+                raise ValueError(
+                    "No associated waveform archives"
+                )
+
+            in_values = (
+
+                files["IN_OR_DTTM"]
+
+                .dropna()
+
+                .unique()
+            )
+
+            out_values = (
+
+                files["OUT_OR_DTTM"]
+
+                .dropna()
+
+                .unique()
+            )
+
+            if (
+                len(in_values) != 1
+                or len(out_values) != 1
+            ):
+
+                raise ValueError(
+                    "Inconsistent surgical timestamps"
+                )
+
+            boundaries = (
+                standardise_surgical_timestamps(
+
+                    in_values[0],
+
+                    out_values[0]
+                )
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+
+            out_or = boundaries["OUT_OR_UTC"]
+
+            surgery_sec = boundaries["surgery_sec"]
+
+            ################################
+            # Decode both channels only once
+            ################################
+
+            segments = (
+                wv.load_art_segments_for_screening(
+                    files
+                )
+            )
+
+            ge_art = prepare_channel(
+
+                segments,
+
+                "GE_ART",
+
+                in_or,
+
+                out_or
+            )
+
+            invp1 = prepare_channel(
+
+                segments,
+
+                "INVP1",
+
+                in_or,
+
+                out_or
+            )
+
+            ################################
+            # Select identical zoom period
+            ################################
+
+            (
+                window_start,
+
+                window_end,
+
+                overlap_found
+
+            ) = select_zoom_window(
+
+                ge_art,
+
+                invp1,
+
+                in_or,
+
+                out_or
+            )
+
+            ################################
+            # Previous observed MAP coverage
+            ################################
+
+            previous = registry.loc[log_id]
+
+            ge_coverage = float(
+                previous["GE_ART_coverage_pct"]
+            )
+
+            invp1_coverage = float(
+                previous["INVP1_coverage_pct"]
+            )
+
+            ################################
+            # 9. Print individual summary
+            ################################
+
+            print(f"\nLOG_ID: {log_id}")
+
+            print(f"Group: {group}")
+
+            print(
+                f"GE_ART fragments: {len(ge_art):,}"
+            )
+
+            print(
+                f"INVP1 fragments: {len(invp1):,}"
+            )
+
+            print(
+                f"GE_ART previous MAP coverage: "
+                f"{ge_coverage:.3f}%"
+            )
+
+            print(
+                f"INVP1 previous MAP coverage: "
+                f"{invp1_coverage:.3f}%"
+            )
+
+            print(
+                f"Overlapping finite-fragment "
+                f"zoom found: {overlap_found}"
+            )
+
+            if not ge_art.empty:
+
+                print("\nGE_ART SQA conditions:")
+
+                print(
+                    ge_art["reason"]
+                    .value_counts()
+                    .to_string()
+                )
+
+            if not invp1.empty:
+
+                total = (
+                    invp1["total_samples"].sum()
+                )
+
+                finite = (
+                    invp1["finite_samples"].sum()
+                )
+
+                print(
+                    f"\nINVP1 finite samples: "
+                    f"{100 * finite / total:.3f}%"
+                )
+
+            ################################
+            # 10. Plot both channels
+            ################################
+
+            fig, axes = plt.subplots(
+
+                3,
+
+                2,
+
+                figsize=(22, 13),
+
+                sharex="row",
+
+                gridspec_kw={
+
+                    "height_ratios": [
+                        1.3,
+                        1,
+                        1
+                    ]
+                }
+            )
+
+            plot_channel(
+
+                axes[:, 0],
+
+                ge_art,
+
+                "GE_ART",
+
+                in_or,
+
+                out_or,
+
+                window_start,
+
+                window_end
+            )
+
+            plot_channel(
+
+                axes[:, 1],
+
+                invp1,
+
+                "INVP1",
+
+                in_or,
+
+                out_or,
+
+                window_start,
+
+                window_end
+            )
+
+            in_local = in_or.tz_convert(
+                LOCAL_TZ
+            )
+
+            out_local = out_or.tz_convert(
+                LOCAL_TZ
+            )
+
+            fig.suptitle(
+
+                f"ART waveform comparison | {log_id}\n"
+
+                f"{group}\n"
+
+                f"IN_OR: {in_local:%Y-%m-%d %H:%M:%S} | "
+
+                f"OUT_OR: {out_local:%Y-%m-%d %H:%M:%S} | "
+
+                f"Duration: {surgery_sec / 60:.1f} min\n"
+
+                f"Previous MAP coverage — "
+
+                f"GE_ART: {ge_coverage:.2f}% | "
+
+                f"INVP1: {invp1_coverage:.2f}%",
+
+                fontsize=14
+            )
+
+            fig.tight_layout(
+
+                rect=[
+                    0,
+                    0,
+                    1,
+                    0.89
+                ]
+            )
+
+            ################################
+            # 11. Export PNG only
+            ################################
+
+            output_file = (
+
+                OUTPUT_DIR
+
+                / f"{group}_{log_id}.png"
+            )
+
+            fig.savefig(
+
+                output_file,
+
+                dpi=180,
+
+                bbox_inches="tight"
+            )
+
+            plt.close(fig)
+
+            completed += 1
+
+            print(f"Exported: {output_file}")
+
+        except Exception as e:
+
+            errors.append({
+
+                "LOG_ID": log_id,
+
+                "error": str(e)
+            })
+
+            plt.close("all")
+
+            print(f"ERROR: {log_id}: {e}")
+
+    ################################
+    # 12. Final summary
+    ################################
+
+    print(f"\nCompleted: {completed}/{len(cohort)}")
+
+    print(f"Errors: {len(errors)}")
+
+    if errors:
+
+        print(
+            pd.DataFrame(errors)
+            .to_string(index=False)
+        )
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+
 ################################
 # Main
 ################################
@@ -4010,9 +9356,13 @@ if __name__ == "__main__":
             "dst_audit",
             "verify_timestamp",
             "without_autocorrelation",
-            "pressure_plausibility"
+            "pressure_plausibility",
+            "art_raw_quality",
+            "ge_art_failed_waveforms",
+            "ge_art_passed_waveforms",
+            "inspect_ge_art_event_assessability"
         ],
-        default="pressure_plausibility"
+        default="inspect_ge_art_event_assessability"
     )
 
     parser.add_argument(
@@ -4074,3 +9424,15 @@ if __name__ == "__main__":
 
     elif args.test == "pressure_plausibility":
         investigate_ge_art_pressure_plausibility()
+
+    elif args.test == "art_raw_quality":
+        inspect_art_raw_quality(n_per_group=20, random_state=args.seed)
+
+    elif args.test == "ge_art_failed_waveforms":
+        investigate_ge_art_failed_waveforms(n_examples=5)
+
+    elif args.test == "ge_art_passed_waveforms":
+        inspect_ge_art_passed_waveforms(n_examples=5)
+
+    elif args.test == "inspect_ge_art_event_assessability":
+        inspect_ge_art_passed_waveforms(n_per_group=10)
