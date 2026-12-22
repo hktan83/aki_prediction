@@ -9336,103 +9336,2176 @@ def plot_art_dual_channel_investigation():
 
     print(f"\nOutput: {OUTPUT_DIR}")
 
+
+
+def investigate_invp1_reconstruction_loss():
+
+    import contextlib
+    import io
+
+    from unittest.mock import patch
+
+    import numpy as np
+    import pandas as pd
+
+    import mover_waveform_validation as wv
+
+    from waveform_decode import standardise_surgical_timestamps
+
+    ################################
+    # 1. Validation cohort
+    ################################
+
+    log_ids = [
+
+        "23cb3cfb8e200e1e",
+
+        "907cf38260bf93d1",
+
+        "e60aa5a5e7a0d6b1",
+
+        "a2022b239bc2831e",
+
+        "9880c6e0e8dfc011",
+
+        "2ab8ecd48591140b"
+    ]
+
+    ################################
+    # 2. Load aligned inventory
+    ################################
+
+    df_aligned = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_aligned["LOG_ID"] = (
+        df_aligned["LOG_ID"].astype(str)
+    )
+
+    grouped = df_aligned.groupby("LOG_ID")
+
+    stage_records = []
+    gap_records = []
+    gap_distribution = []
+    errors = []
+
+    ################################
+    # 3. Investigate timestamp gaps
+    ################################
+
+    def inspect_fragment_gaps(
+        segments,
+        log_id,
+        in_or,
+        out_or
+    ):
+
+        df = segments.copy()
+
+        df["timestamp"] = pd.to_datetime(
+            df["timestamp"],
+            utc=True
+        ).astype("datetime64[ns, UTC]")
+
+        df["sample_count"] = (
+            df["raw_values"].apply(len)
+        )
+
+        df["duration_sec"] = (
+            df["sample_count"]
+            / df["sample_rate_hz"]
+        )
+
+        df["end_timestamp"] = (
+
+            df["timestamp"]
+
+            + pd.to_timedelta(
+                df["duration_sec"],
+                unit="s"
+            )
+        )
+
+        ################################
+        # Restrict to intraoperative recordings
+        ################################
+
+        df = df.loc[
+
+            (df["end_timestamp"] > in_or)
+
+            & (df["timestamp"] < out_or)
+
+            & (df["sample_rate_hz"] > 0)
+
+            & (df["sample_count"] > 0)
+        ].copy()
+
+        df = df.sort_values(
+
+            [
+                "filename",
+                "sample_rate_hz",
+                "timestamp"
+            ]
+        )
+
+        ################################
+        # Compare consecutive fragments
+        # within the same recording archive
+        ################################
+
+        previous_end = df.groupby(
+
+            [
+                "filename",
+                "sample_rate_hz"
+            ]
+
+        )["end_timestamp"].shift(1)
+
+        df["gap_ms"] = (
+
+            df["timestamp"] - previous_end
+
+        ).dt.total_seconds() * 1000
+
+        df = df.loc[
+            df["gap_ms"].notna()
+        ].copy()
+
+        if df.empty:
+            return
+
+        gaps = df["gap_ms"].to_numpy()
+
+        nominal_sample_ms = (
+
+            1000 / df["sample_rate_hz"].to_numpy()
+        )
+
+        ################################
+        # Estimate gap in native sample units
+        ################################
+
+        df["gap_samples"] = np.rint(
+
+            gaps / nominal_sample_ms
+
+        ).astype(int)
+
+        ################################
+        # Individual procedure summary
+        ################################
+
+        gap_records.append({
+
+            "LOG_ID": log_id,
+
+            "fragment_pairs": len(df),
+
+            "median_gap_ms": np.median(gaps),
+
+            "p5_gap_ms": np.percentile(
+                gaps, 5
+            ),
+
+            "p95_gap_ms": np.percentile(
+                gaps, 95
+            ),
+
+            "min_gap_ms": gaps.min(),
+
+            "max_gap_ms": gaps.max(),
+
+            "negative_gap_pct": (
+                100 * np.mean(gaps < 0)
+            ),
+
+            "exact_zero_gap_pct": (
+                100 * np.mean(gaps == 0)
+            ),
+
+            "positive_gap_pct": (
+                100 * np.mean(gaps > 0)
+            ),
+
+            "within_5ms_pct": (
+                100 * np.mean(
+                    np.abs(gaps) <= 5
+                )
+            ),
+
+            "within_10ms_pct": (
+                100 * np.mean(
+                    np.abs(gaps) <= 10
+                )
+            ),
+
+            "rounded_overlap_pairs": (
+                df["gap_samples"] < 0
+            ).sum(),
+
+            "rounded_contiguous_pairs": (
+                df["gap_samples"] == 0
+            ).sum(),
+
+            "rounded_gap_pairs": (
+                df["gap_samples"] > 0
+            ).sum()
+        })
+
+        ################################
+        # Distribution of timing discrepancies
+        ################################
+
+        bins = [
+
+            -np.inf,
+
+            -100,
+
+            -50,
+
+            -20,
+
+            -10,
+
+            -5,
+
+            5,
+
+            10,
+
+            20,
+
+            50,
+
+            100,
+
+            np.inf
+        ]
+
+        labels = [
+
+            "< -100 ms",
+
+            "-100 to -50 ms",
+
+            "-50 to -20 ms",
+
+            "-20 to -10 ms",
+
+            "-10 to -5 ms",
+
+            "-5 to +5 ms",
+
+            "+5 to +10 ms",
+
+            "+10 to +20 ms",
+
+            "+20 to +50 ms",
+
+            "+50 to +100 ms",
+
+            "> +100 ms"
+        ]
+
+        categories = pd.cut(
+
+            df["gap_ms"],
+
+            bins=bins,
+
+            labels=labels,
+
+            include_lowest=True
+        )
+
+        counts = categories.value_counts(
+            sort=False
+        )
+
+        for category, count in counts.items():
+
+            gap_distribution.append({
+
+                "LOG_ID": log_id,
+
+                "gap_group": str(category),
+
+                "fragment_pairs": int(count),
+
+                "percentage": (
+                    100 * count / len(df)
+                )
+            })
+
+    ################################
+    # 4. Summarise reconstructed blocks
+    ################################
+
+    def summarise_blocks(blocks):
+
+        block_durations = []
+
+        finite_runs = []
+
+        total_finite_sec = 0.0
+
+        total_signal_sec = 0.0
+
+        for block in blocks:
+
+            signal = np.asarray(
+                block["signal"],
+                dtype=float
+            )
+
+            fs = float(
+                block["fs"]
+            )
+
+            if len(signal) == 0 or fs <= 0:
+                continue
+
+            block_duration = (
+                len(signal) / fs
+            )
+
+            block_durations.append(
+                block_duration
+            )
+
+            total_signal_sec += block_duration
+
+            finite = np.isfinite(signal)
+
+            total_finite_sec += (
+                finite.sum() / fs
+            )
+
+            ################################
+            # Identify uninterrupted finite runs
+            ################################
+
+            transitions = np.diff(
+
+                np.r_[
+                    False,
+                    finite,
+                    False
+                ].astype(np.int8)
+            )
+
+            starts = np.flatnonzero(
+                transitions == 1
+            )
+
+            ends = np.flatnonzero(
+                transitions == -1
+            )
+
+            durations = (
+                ends - starts
+            ) / fs
+
+            finite_runs.extend(
+                durations.tolist()
+            )
+
+        block_durations = np.asarray(
+            block_durations
+        )
+
+        finite_runs = np.asarray(
+            finite_runs
+        )
+
+        short_runs = (
+            finite_runs < 8
+        )
+
+        eligible_runs = (
+            finite_runs >= 8
+        )
+
+        return {
+
+            "blocks": len(block_durations),
+
+            "signal_duration_sec": (
+                total_signal_sec
+            ),
+
+            "finite_signal_sec": (
+                total_finite_sec
+            ),
+
+            "median_block_sec": (
+                np.median(block_durations)
+                if len(block_durations)
+                else 0
+            ),
+
+            "longest_block_sec": (
+                block_durations.max()
+                if len(block_durations)
+                else 0
+            ),
+
+            "finite_runs": len(finite_runs),
+
+            "median_finite_run_sec": (
+                np.median(finite_runs)
+                if len(finite_runs)
+                else 0
+            ),
+
+            "longest_finite_run_sec": (
+                finite_runs.max()
+                if len(finite_runs)
+                else 0
+            ),
+
+            "runs_lt_8sec": (
+                short_runs.sum()
+            ),
+
+            "runs_ge_8sec": (
+                eligible_runs.sum()
+            ),
+
+            "short_run_duration_sec": (
+                finite_runs[short_runs].sum()
+            ),
+
+            "eligible_run_duration_sec": (
+                finite_runs[eligible_runs].sum()
+            )
+        }
+
+    ################################
+    # 5. Capture existing pipeline stages
+    ################################
+
+    original_restrict = (
+        wv.restrict_waveform_to_surgery
+    )
+
+    original_extract = (
+        wv.extract_abp_beat_features
+    )
+
+    original_quality = (
+        wv.assess_abp_jsqi
+    )
+
+    def evaluate_method(
+        segments,
+        log_id,
+        in_or,
+        out_or,
+        surgery_sec,
+        timestamp_aligned
+    ):
+
+        method = (
+
+            "V4_timestamp_aligned"
+
+            if timestamp_aligned
+
+            else "V3_sequential"
+        )
+
+        metrics = {
+
+            "LOG_ID": log_id,
+
+            "method": method,
+
+            "surgery_minutes": (
+                surgery_sec / 60
+            ),
+
+            **summarise_blocks([]),
+
+            "candidate_beats": 0,
+
+            "accepted_beats": 0,
+
+            "rejected_beats": 0,
+
+            "observed_MAP_sec": 0.0,
+
+            "MAP_coverage_pct": 0.0
+        }
+
+        ################################
+        # Capture intraoperative blocks
+        ################################
+
+        def capture_restrict(
+            *args,
+            **kwargs
+        ):
+
+            blocks, surgery_minutes = (
+                original_restrict(
+                    *args,
+                    **kwargs
+                )
+            )
+
+            metrics.update(
+                summarise_blocks(blocks)
+            )
+
+            return blocks, surgery_minutes
+
+        ################################
+        # Capture candidate beats
+        ################################
+
+        def capture_extract(
+            *args,
+            **kwargs
+        ):
+
+            beats = original_extract(
+                *args,
+                **kwargs
+            )
+
+            metrics["candidate_beats"] += len(
+                beats
+            )
+
+            return beats
+
+        ################################
+        # Capture final jSQI outcome
+        ################################
+
+        def capture_quality(
+            *args,
+            **kwargs
+        ):
+
+            quality = original_quality(
+                *args,
+                **kwargs
+            )
+
+            if not quality.empty:
+
+                metrics["accepted_beats"] += int(
+
+                    (~quality["Final_bad"]).sum()
+                )
+
+                metrics["rejected_beats"] += int(
+
+                    quality["Final_bad"].sum()
+                )
+
+            return quality
+
+        ################################
+        # Execute unchanged production pipeline
+        ################################
+
+        with (
+
+            patch.object(
+                wv,
+                "restrict_waveform_to_surgery",
+                capture_restrict
+            ),
+
+            patch.object(
+                wv,
+                "extract_abp_beat_features",
+                capture_extract
+            ),
+
+            patch.object(
+                wv,
+                "assess_abp_jsqi",
+                capture_quality
+            ),
+
+            contextlib.redirect_stdout(
+                io.StringIO()
+            ),
+
+            contextlib.redirect_stderr(
+                io.StringIO()
+            )
+        ):
+
+            intervals = (
+                wv.screen_invp1_coverage(
+
+                    segments,
+
+                    in_or,
+
+                    out_or,
+
+                    return_intervals=True,
+
+                    timestamp_aligned=timestamp_aligned
+                )
+            )
+
+        if not intervals.empty:
+
+            metrics["observed_MAP_sec"] = float(
+
+                intervals["duration_sec"].sum()
+            )
+
+        metrics["MAP_coverage_pct"] = (
+
+            100
+
+            * metrics["observed_MAP_sec"]
+
+            / surgery_sec
+        )
+
+        return metrics
+
+    ################################
+    # 6. Process validation procedures
+    ################################
+
+    for log_id in tqdm(
+
+        log_ids,
+
+        desc="INVP1 reconstruction investigation",
+
+        unit="procedure"
+    ):
+
+        try:
+
+            files = grouped.get_group(
+                log_id
+            )
+
+            in_values = (
+
+                files["IN_OR_DTTM"]
+
+                .dropna()
+
+                .unique()
+            )
+
+            out_values = (
+
+                files["OUT_OR_DTTM"]
+
+                .dropna()
+
+                .unique()
+            )
+
+            if (
+                len(in_values) != 1
+                or len(out_values) != 1
+            ):
+
+                raise ValueError(
+                    "Inconsistent surgical timestamps"
+                )
+
+            boundaries = (
+                standardise_surgical_timestamps(
+
+                    in_values[0],
+
+                    out_values[0]
+                )
+            )
+
+            in_or = boundaries["IN_OR_UTC"]
+
+            out_or = boundaries["OUT_OR_UTC"]
+
+            surgery_sec = boundaries["surgery_sec"]
+
+            ################################
+            # Decode waveform only once
+            ################################
+
+            segments = (
+                wv.load_art_segments_for_screening(
+                    files
+                )
+            )
+
+            segments = segments.loc[
+
+                segments["channel"] == "INVP1"
+
+            ].copy()
+
+            if segments.empty:
+
+                raise ValueError(
+                    "No INVP1 recordings"
+                )
+
+            ################################
+            # Inspect original timestamps
+            ################################
+
+            inspect_fragment_gaps(
+
+                segments,
+
+                log_id,
+
+                in_or,
+
+                out_or
+            )
+
+            ################################
+            # Compare reconstruction methods
+            ################################
+
+            for timestamp_aligned in [
+                False,
+                True
+            ]:
+
+                metrics = evaluate_method(
+
+                    segments,
+
+                    log_id,
+
+                    in_or,
+
+                    out_or,
+
+                    surgery_sec,
+
+                    timestamp_aligned
+                )
+
+                stage_records.append(
+                    metrics
+                )
+
+        except Exception as e:
+
+            errors.append({
+
+                "LOG_ID": log_id,
+
+                "error": str(e)
+            })
+
+    ################################
+    # 7. Timestamp gap summary
+    ################################
+
+    df_gaps = pd.DataFrame(
+        gap_records
+    )
+
+    print("\nINVP1 original fragment timing:")
+
+    print(
+        df_gaps.round(3)
+        .to_string(index=False)
+    )
+
+    ################################
+    # 8. Gap distribution
+    ################################
+
+    df_distribution = pd.DataFrame(
+        gap_distribution
+    )
+
+    if not df_distribution.empty:
+
+        print("\nTimestamp gap distribution (%):")
+
+        print(
+
+            df_distribution.pivot(
+
+                index="gap_group",
+
+                columns="LOG_ID",
+
+                values="percentage"
+
+            ).round(3).to_string()
+        )
+
+    ################################
+    # 9. Individual stage comparison
+    ################################
+
+    result = pd.DataFrame(
+        stage_records
+    )
+
+    if not result.empty:
+
+        print("\nINVP1 individual stage comparison:")
+
+        print(
+
+            result.round(3)
+            .to_string(index=False)
+        )
+
+        ################################
+        # 10. Aggregate stage comparison
+        ################################
+
+        summary_columns = [
+
+            "blocks",
+
+            "signal_duration_sec",
+
+            "finite_signal_sec",
+
+            "finite_runs",
+
+            "runs_lt_8sec",
+
+            "runs_ge_8sec",
+
+            "short_run_duration_sec",
+
+            "eligible_run_duration_sec",
+
+            "candidate_beats",
+
+            "accepted_beats",
+
+            "rejected_beats",
+
+            "observed_MAP_sec"
+        ]
+
+        print("\nINVP1 aggregate reconstruction comparison:")
+
+        print(
+
+            result.groupby("method")[
+
+                summary_columns
+
+            ].sum().T.round(3).to_string()
+        )
+
+        ################################
+        # 11. MAP coverage comparison
+        ################################
+
+        coverage = result.pivot(
+
+            index="LOG_ID",
+
+            columns="method",
+
+            values="MAP_coverage_pct"
+        )
+
+        expected_methods = [
+
+            "V3_sequential",
+
+            "V4_timestamp_aligned"
+        ]
+
+        coverage = coverage.reindex(columns=expected_methods)
+        coverage["coverage_change_pp"] = (coverage["V4_timestamp_aligned"] - coverage["V3_sequential"])
+
+        print("\nINVP1 MAP coverage comparison:")
+        print(coverage.round(3).to_string())
+
+    ################################
+    # 12. Processing summary
+    ################################
+    print(f"\nCompleted method evaluations: {len(result)}/12")
+    print(f"Errors: {len(errors)}")
+
+    if errors:
+        print(pd.DataFrame(errors).to_string(index=False))
+
+    return result, df_gaps, df_distribution
+
+
+
+def investigate_invp1_fragment_continuity():
+
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    import mover_waveform_validation as wv
+    from waveform_decode import standardise_surgical_timestamps
+
+    LOG_IDS = [
+        "23cb3cfb8e200e1e",
+        "a2022b239bc2831e",
+        "2ab8ecd48591140b"
+    ]
+
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "INVP1_fragment_continuity"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df_aligned["LOG_ID"] = df_aligned["LOG_ID"].astype(str)
+
+    pair_records = []
+    archive_records = []
+    errors = []
+
+    def calibrate(row):
+        raw = np.asarray(row.raw_values, dtype=float)
+        pressure = raw * row.gain_corrected + row.offset
+        pressure[np.isin(raw, [-32767, -32768])] = np.nan
+        return pressure
+
+    ################################
+    # Inspect original fragment order
+    ################################
+
+    for log_id in tqdm(LOG_IDS, desc="INVP1 fragment continuity"):
+
+        try:
+            files = df_aligned.loc[df_aligned["LOG_ID"] == log_id]
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+
+            segments = wv.load_art_segments_for_screening(files)
+            segments = segments.loc[segments["channel"] == "INVP1"].copy()
+
+            if segments.empty:
+                raise ValueError("No INVP1 recordings")
+
+            # Preserve the decoder-returned fragment order.
+            # Do not sort fragments by timestamp.
+            segments = segments.reset_index(drop=True)
+            segments["source_order"] = np.arange(len(segments))
+            segments["timestamp"] = pd.to_datetime(
+                segments["timestamp"], utc=True
+            ).astype("datetime64[ns, UTC]")
+
+            best_example = None
+
+            ################################
+            # Analyse each archive separately
+            ################################
+
+            for filename, group in segments.groupby("filename", sort=False):
+
+                rows = list(group.itertuples(index=False))
+
+                if len(rows) < 2:
+                    continue
+
+                durations = np.array([
+                    len(row.raw_values) / row.sample_rate_hz
+                    for row in rows
+                ])
+
+                starts = [row.timestamp for row in rows]
+
+                ends = [
+                    start + pd.Timedelta(seconds=duration)
+                    for start, duration in zip(starts, durations)
+                ]
+
+                sample_duration = durations.sum()
+                timestamp_span = (max(ends) - min(starts)).total_seconds()
+
+                archive_records.append({
+                    "LOG_ID": log_id,
+                    "filename": filename,
+                    "fragments": len(rows),
+                    "sample_duration_sec": sample_duration,
+                    "timestamp_span_sec": timestamp_span,
+                    "duration_difference_sec": sample_duration - timestamp_span,
+                    "integer_second_timestamp_pct": 100 * np.mean([
+                        t.microsecond == 0 and t.nanosecond == 0
+                        for t in starts
+                    ])
+                })
+
+                ################################
+                # Consecutive fragment timing
+                ################################
+
+                gaps = np.array([
+                    (starts[i] - ends[i - 1]).total_seconds()
+                    for i in range(1, len(rows))
+                ])
+
+                for i in range(1, len(rows)):
+
+                    previous = rows[i - 1]
+                    current = rows[i]
+
+                    # Only inspect pairs fully within surgery.
+                    if starts[i - 1] < in_or or ends[i] > out_or:
+                        continue
+
+                    if previous.sample_rate_hz != current.sample_rate_hz:
+                        continue
+
+                    gap_sec = gaps[i - 1]
+
+                    raw_previous = np.asarray(previous.raw_values)
+                    raw_current = np.asarray(current.raw_values)
+
+                    if len(raw_previous) == 0 or len(raw_current) == 0:
+                        continue
+
+                    pressure_previous = calibrate(previous)
+                    pressure_current = calibrate(current)
+
+                    duplicate_timestamp = starts[i] == starts[i - 1]
+                    duplicate_payload = np.array_equal(raw_previous, raw_current)
+
+                    ################################
+                    # Distinguish invalid and informative data
+                    ################################
+
+                    finite_pair = (
+                        np.isfinite(pressure_previous).all()
+                        and np.isfinite(pressure_current).all()
+                    )
+
+                    informative_pair = (
+                        finite_pair
+                        and np.ptp(pressure_previous) > 0
+                        and np.ptp(pressure_current) > 0
+                    )
+
+                    ################################
+                    # Waveform boundary continuity
+                    ################################
+
+                    if (
+                        np.isfinite(pressure_previous[-1])
+                        and np.isfinite(pressure_current[0])
+                    ):
+                        seam_jump = abs(
+                            pressure_current[0] - pressure_previous[-1]
+                        )
+                    else:
+                        seam_jump = np.nan
+
+                    ################################
+                    # Compare seam with native sample changes
+                    ################################
+
+                    nearby_differences = np.r_[
+                        np.abs(np.diff(pressure_previous[-20:])),
+                        np.abs(np.diff(pressure_current[:20]))
+                    ]
+
+                    nearby_differences = nearby_differences[
+                        np.isfinite(nearby_differences)
+                    ]
+
+                    native_change = (
+                        np.median(nearby_differences)
+                        if len(nearby_differences)
+                        else np.nan
+                    )
+
+                    ################################
+                    # Identify compensating timing discrepancies
+                    ################################
+
+                    next_gap = gaps[i] if i < len(gaps) else np.nan
+
+                    compensated = (
+                        np.isfinite(next_gap)
+                        and abs(gap_sec) >= 0.1
+                        and gap_sec * next_gap < 0
+                        and abs(gap_sec + next_gap) <= 0.01
+                    )
+
+                    if duplicate_timestamp:
+                        timing_group = "Duplicate_timestamp"
+                    elif gap_sec < -0.005:
+                        timing_group = "Overlap"
+                    elif gap_sec > 0.005:
+                        timing_group = "Positive_gap"
+                    else:
+                        timing_group = "Contiguous"
+
+                    pair_records.append({
+                        "LOG_ID": log_id,
+                        "filename": filename,
+                        "source_order": current.source_order,
+                        "timing_group": timing_group,
+                        "gap_ms": gap_sec * 1000,
+                        "next_gap_ms": next_gap * 1000,
+                        "duplicate_timestamp": duplicate_timestamp,
+                        "duplicate_payload": duplicate_payload,
+                        "informative_pair": informative_pair,
+                        "informative_duplicate_payload": (
+                            informative_pair and duplicate_payload
+                        ),
+                        "compensated_gap": compensated,
+                        "seam_jump_mmhg": seam_jump,
+                        "native_change_mmhg": native_change
+                    })
+
+                    ################################
+                    # Select representative example
+                    ################################
+
+                    if (
+                        best_example is None
+                        and duplicate_timestamp
+                        and not duplicate_payload
+                        and compensated
+                        and informative_pair
+                    ):
+                        lower = max(0, i - 3)
+                        upper = min(len(rows), i + 4)
+
+                        best_example = {
+                            "rows": rows[lower:upper],
+                            "filename": filename
+                        }
+
+            ################################
+            # Plot timestamp vs sequential samples
+            ################################
+
+            if best_example is not None:
+
+                example_rows = best_example["rows"]
+
+                fig, axes = plt.subplots(2, 1, figsize=(18, 8))
+                palette = plt.get_cmap("tab10")
+
+                sequential_start = example_rows[0].timestamp
+                example_table = []
+
+                for fragment_index, row in enumerate(example_rows):
+
+                    pressure = calibrate(row)
+                    fs = float(row.sample_rate_hz)
+                    duration = len(pressure) / fs
+
+                    offsets = np.arange(len(pressure)) / fs
+
+                    actual_times = (
+                        row.timestamp
+                        + pd.to_timedelta(offsets, unit="s")
+                    )
+
+                    sequential_times = (
+                        sequential_start
+                        + pd.to_timedelta(offsets, unit="s")
+                    )
+
+                    colour = palette(fragment_index % 10)
+
+                    axes[0].plot(
+                        actual_times,
+                        pressure,
+                        color=colour,
+                        linewidth=1.2,
+                        label=f"Fragment {fragment_index + 1}"
+                    )
+
+                    axes[1].plot(
+                        sequential_times,
+                        pressure,
+                        color=colour,
+                        linewidth=1.2
+                    )
+
+                    axes[0].axvline(
+                        row.timestamp,
+                        color=colour,
+                        linestyle=":",
+                        alpha=0.6
+                    )
+
+                    axes[1].axvline(
+                        sequential_start,
+                        color=colour,
+                        linestyle=":",
+                        alpha=0.6
+                    )
+
+                    example_table.append({
+                        "fragment": fragment_index + 1,
+                        "source_order": row.source_order,
+                        "original_timestamp": row.timestamp.tz_convert(LOCAL_TZ),
+                        "sequential_timestamp": sequential_start.tz_convert(LOCAL_TZ),
+                        "samples": len(pressure),
+                        "duration_sec": duration
+                    })
+
+                    sequential_start += pd.Timedelta(seconds=duration)
+
+                axes[0].set_title(
+                    "A. Original timestamp-based reconstruction"
+                )
+
+                axes[1].set_title(
+                    "B. Sequential samples in decoder-returned order"
+                )
+
+                axes[0].legend(
+                    loc="upper right",
+                    ncol=min(7, len(example_rows))
+                )
+
+                # Use identical axis ranges for both panels.
+                xmin = min(row.timestamp for row in example_rows)
+
+                xmax = max(
+                    sequential_start,
+                    max(
+                        row.timestamp + pd.Timedelta(
+                            seconds=len(row.raw_values) / row.sample_rate_hz
+                        )
+                        for row in example_rows
+                    )
+                )
+
+                finite_pressure = np.concatenate([
+                    calibrate(row) for row in example_rows
+                ])
+
+                finite_pressure = finite_pressure[
+                    np.isfinite(finite_pressure)
+                ]
+
+                if len(finite_pressure):
+
+                    ymin = finite_pressure.min()
+                    ymax = finite_pressure.max()
+                    margin = max(1, 0.05 * (ymax - ymin))
+
+                    for ax in axes:
+                        ax.set_ylim(ymin - margin, ymax + margin)
+
+                for ax in axes:
+
+                    ax.set_xlim(xmin, xmax)
+                    ax.set_ylabel("Pressure (mmHg)")
+                    ax.set_xlabel("MOVER local recording time")
+                    ax.grid(alpha=0.2)
+
+                    ax.xaxis.set_major_formatter(
+                        mdates.DateFormatter(
+                            "%H:%M:%S",
+                            tz=LOCAL_TZ
+                        )
+                    )
+
+                fig.suptitle(
+                    f"INVP1 fragment continuity | {log_id}\n"
+                    f"{best_example['filename']}",
+                    fontsize=14
+                )
+
+                fig.tight_layout(rect=[0, 0, 1, 0.92])
+
+                output_file = OUTPUT_DIR / f"{log_id}_fragment_continuity.png"
+                fig.savefig(output_file, dpi=180, bbox_inches="tight")
+                plt.close(fig)
+
+                print(f"\nRepresentative fragments: {log_id}")
+                print(pd.DataFrame(example_table).to_string(index=False))
+                print(f"Exported: {output_file}")
+
+            else:
+                print(f"\nNo qualifying compensated duplicate example: {log_id}")
+
+        except Exception as e:
+            errors.append({"LOG_ID": log_id, "error": str(e)})
+            print(f"ERROR: {log_id}: {e}")
+
+    ################################
+    # 6. Fragment comparison summary
+    ################################
+
+    df_pairs = pd.DataFrame(pair_records)
+
+    if not df_pairs.empty:
+
+        summary = df_pairs.groupby(
+            ["LOG_ID", "timing_group"]
+        ).agg(
+            fragment_pairs=("timing_group", "size"),
+            duplicate_timestamps=("duplicate_timestamp", "sum"),
+            duplicate_payloads=("duplicate_payload", "sum"),
+            informative_pairs=("informative_pair", "sum"),
+            informative_duplicate_payloads=("informative_duplicate_payload", "sum"),
+            compensated_gaps=("compensated_gap", "sum"),
+            median_gap_ms=("gap_ms", "median"),
+            median_seam_jump=("seam_jump_mmhg", "median"),
+            median_native_change=("native_change_mmhg", "median")
+        )
+
+        summary["duplicate_payload_pct"] = (
+            100 * summary["duplicate_payloads"] / summary["fragment_pairs"]
+        )
+
+        summary["compensated_gap_pct"] = (
+            100 * summary["compensated_gaps"] / summary["fragment_pairs"]
+        )
+
+        summary["informative_duplicate_pct"] = (
+            100 * summary["informative_duplicate_payloads"]
+            / summary["informative_pairs"].replace(0, np.nan)
+        )
+
+        print("\nINVP1 consecutive fragment comparison:")
+        print(summary.round(3).to_string())
+
+    ################################
+    # 7. Archive duration comparison
+    ################################
+
+    df_archives = pd.DataFrame(archive_records)
+
+    if not df_archives.empty:
+
+        archive_summary = df_archives.groupby("LOG_ID").agg(
+            archives=("filename", "size"),
+            fragments=("fragments", "sum"),
+            sample_duration_sec=("sample_duration_sec", "sum"),
+            timestamp_span_sec=("timestamp_span_sec", "sum"),
+            duration_difference_sec=("duration_difference_sec", "sum"),
+            median_archive_difference_sec=("duration_difference_sec", "median"),
+            max_archive_difference_sec=("duration_difference_sec", "max"),
+            integer_second_timestamp_pct=("integer_second_timestamp_pct", "mean")
+        )
+
+        print("\nINVP1 archive duration comparison:")
+        print(archive_summary.round(3).to_string())
+
+    print(f"\nErrors: {len(errors)}")
+
+    if errors:
+        print(pd.DataFrame(errors).to_string(index=False))
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+
+    return df_pairs, df_archives
+
+
+
+
+def investigate_invp1_timestamp_correction():
+    """Compare sequential, strict timestamp and corrected reconstruction."""
+
+    import contextlib
+    import os
+    from pathlib import Path
+    from waveform_decode import standardise_surgical_timestamps
+    from mover_waveform_validation import (
+        load_art_segments_for_screening,
+        screen_invp1_coverage,
+        correct_invp1_fragment_timestamps
+    )
+
+    LOG_IDS = [
+        "23cb3cfb8e200e1e",
+        "907cf38260bf93d1",
+        "e60aa5a5e7a0d6b1",
+        "a2022b239bc2831e",
+        "9880c6e0e8dfc011",
+        "2ab8ecd48591140b"
+    ]
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "INVP1_timestamp_correction"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df = df.loc[df["LOG_ID"].isin(LOG_IDS)]
+
+    records = []
+    corrections = []
+    errors = []
+
+    for log_id in tqdm(LOG_IDS, desc="INVP1 timestamp correction", unit="procedure"):
+
+        try:
+            files = df.loc[df["LOG_ID"] == log_id]
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            # Decode original waveform once
+            segments = load_art_segments_for_screening(files)
+            segments = segments.loc[segments["channel"] == "INVP1"].copy()
+
+            if segments.empty:
+                raise ValueError("No INVP1 waveform")
+
+            # Apply targeted timestamp correction
+            corrected, stats = correct_invp1_fragment_timestamps(segments)
+
+            corrections.append({
+                "LOG_ID": log_id,
+                "total_fragments": len(segments),
+                **stats,
+                "corrected_pct": 100 * stats["corrected_fragments"] / len(segments)
+            })
+
+            methods = [
+                ("V3_sequential", segments, False),
+                ("V4_timestamp_aligned", segments, True),
+                ("V5_timestamp_corrected", corrected, True)
+            ]
+
+            for method, data, timestamp_aligned in methods:
+
+                try:
+                    with open(os.devnull, "w") as quiet:
+                        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                            intervals = screen_invp1_coverage(
+                                data, in_or, out_or,
+                                return_intervals=True,
+                                timestamp_aligned=timestamp_aligned
+                            )
+
+                    observed_sec = float(intervals["duration_sec"].sum()) if not intervals.empty else 0.0
+
+                    if not np.isfinite(observed_sec) or not 0 <= observed_sec <= surgery_sec + 1e-6:
+                        raise ValueError("Invalid observed MAP duration")
+
+                    records.append({
+                        "LOG_ID": log_id,
+                        "method": method,
+                        "surgery_minutes": surgery_sec / 60,
+                        "observed_MAP_sec": observed_sec,
+                        "MAP_coverage_pct": 100 * observed_sec / surgery_sec,
+                        "SQA_pass": observed_sec > 0
+                    })
+
+                except Exception as exc:
+                    errors.append({"LOG_ID": log_id, "method": method, "error": str(exc)})
+
+        except Exception as exc:
+            errors.append({"LOG_ID": log_id, "method": "Preparation", "error": str(exc)})
+
+    df_results = pd.DataFrame(records)
+    df_corrections = pd.DataFrame(corrections)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "method", "error"])
+
+    df_results.to_csv(OUTPUT_DIR / "INVP1_reconstruction_comparison.csv", index=False)
+    df_corrections.to_csv(OUTPUT_DIR / "INVP1_timestamp_corrections.csv", index=False)
+    df_errors.to_csv(OUTPUT_DIR / "INVP1_errors.csv", index=False)
+
+    print("\nINVP1 timestamp correction summary:")
+    print(df_corrections.round(3).to_string(index=False))
+
+    print("\nINVP1 individual reconstruction comparison:")
+    print(df_results.round(3).to_string(index=False))
+
+    if not df_results.empty:
+
+        expected_methods = ["V3_sequential", "V4_timestamp_aligned", "V5_timestamp_corrected"]
+
+        coverage = df_results.pivot(index="LOG_ID", columns="method", values="MAP_coverage_pct")
+        coverage = coverage.reindex(columns=expected_methods)
+        coverage["V5_vs_V4_pp"] = coverage["V5_timestamp_corrected"] - coverage["V4_timestamp_aligned"]
+        coverage["V5_vs_V3_pp"] = coverage["V5_timestamp_corrected"] - coverage["V3_sequential"]
+
+        print("\nINVP1 MAP coverage comparison:")
+        print(coverage.round(3).to_string())
+
+        coverage.to_csv(OUTPUT_DIR / "INVP1_MAP_coverage_comparison.csv")
+
+        aggregate = df_results.groupby("method").agg(
+            LOG_IDs=("LOG_ID", "nunique"),
+            SQA_pass=("SQA_pass", "sum"),
+            observed_MAP_sec=("observed_MAP_sec", "sum"),
+            mean_coverage_pct=("MAP_coverage_pct", "mean"),
+            median_coverage_pct=("MAP_coverage_pct", "median")
+        )
+
+        print("\nINVP1 aggregate reconstruction comparison:")
+        print(aggregate.reindex(expected_methods).round(3).to_string())
+
+    print(f"\nCompleted method evaluations: {len(df_results)}/18")
+    print(f"Errors: {len(df_errors)}")
+
+    if not df_errors.empty:
+        print(df_errors.to_string(index=False))
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+
+
+
+
+def investigate_invp1_ambiguous_timestamps():
+    """Investigate ambiguous INVP1 timestamp correction patterns."""
+
+    import matplotlib.dates as mdates
+    from zoneinfo import ZoneInfo
+    from pathlib import Path
+    from mover_waveform_validation import (
+        load_art_segments_for_screening,
+        correct_invp1_fragment_timestamps
+    )
+
+    LOG_ID = "907cf38260bf93d1"
+    ONE_SEC_NS = 1_000_000_000
+    TIMEZONE = ZoneInfo("America/Los_Angeles")
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "INVP1_ambiguous_timestamps"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Load original INVP1 fragments
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    files = df.loc[df["LOG_ID"] == LOG_ID]
+    segments = load_art_segments_for_screening(files)
+    segments = segments.loc[segments["channel"] == "INVP1"].copy()
+    corrected, stats = correct_invp1_fragment_timestamps(segments)
+
+    records = []
+    archives = []
+    examples = []
+
+    for filename, group in corrected.groupby("filename", sort=False):
+
+        group = group.reset_index(drop=True)
+        timestamps = group["timestamp_before_v5"].astype("int64").to_numpy()
+        shifts = group["timestamp_shift_sec"].to_numpy()
+        durations = np.array([
+            len(raw) / fs if fs > 0 else np.nan
+            for raw, fs in zip(group["raw_values"], group["sample_rate_hz"])
+        ])
+
+        # Compare archive sample duration with timestamp span
+        sample_duration = durations.sum()
+        timestamp_span = (timestamps[-1] - timestamps[0]) / ONE_SEC_NS + durations[-1]
+
+        archives.append({
+            "filename": filename,
+            "fragments": len(group),
+            "sample_duration_sec": sample_duration,
+            "timestamp_span_sec": timestamp_span,
+            "duration_difference_sec": sample_duration - timestamp_span,
+            "corrected_fragments": int(shifts.sum())
+        })
+
+        if len(group) < 4:
+            continue
+
+        gaps = np.diff(timestamps)
+        candidates = np.flatnonzero(
+            (gaps[:-1] == 0) & (gaps[1:] == 2 * ONE_SEC_NS)
+        ) + 1
+        candidate_set = set(candidates)
+
+        for i in candidates:
+
+            # Reproduce V5 ambiguous timing criterion
+            if i < 2:
+                continue
+
+            previous_gap = timestamps[i - 1] - timestamps[i - 2]
+
+            if previous_gap != 2 * ONE_SEC_NS or shifts[i - 2] != 0:
+                continue
+
+            previous_candidate = (i - 2) in candidate_set
+            reason = (
+                "Earlier_candidate_not_corrected"
+                if previous_candidate
+                else "Unpaired_preceding_gap"
+            )
+
+            start = max(0, i - 4)
+            end = min(len(group), i + 5)
+            window = group.iloc[start:end].copy()
+            relative_times = (timestamps[start:end] - timestamps[start]) / ONE_SEC_NS
+
+            records.append({
+                "filename": filename,
+                "fragment_index": i,
+                "timestamp": group.loc[i, "timestamp_before_v5"],
+                "ambiguity_type": reason,
+                "previous_candidate": previous_candidate,
+                "local_timestamp_pattern": ",".join(f"{t:g}" for t in relative_times),
+                "previous_gap_sec": previous_gap / ONE_SEC_NS,
+                "duplicate_gap_sec": gaps[i - 1] / ONE_SEC_NS,
+                "following_gap_sec": gaps[i] / ONE_SEC_NS
+            })
+
+            examples.append({
+                "filename": filename,
+                "fragment_index": i,
+                "reason": reason,
+                "window": window
+            })
+
+    df_ambiguous = pd.DataFrame(records)
+    df_archives = pd.DataFrame(archives)
+
+    # Export timing diagnostics
+    df_ambiguous.to_csv(OUTPUT_DIR / "INVP1_ambiguous_fragments.csv", index=False)
+    df_archives.to_csv(OUTPUT_DIR / "INVP1_archive_duration.csv", index=False)
+
+    print("\nV5 timestamp correction summary:")
+    print(pd.Series(stats).to_string())
+
+    print("\nINVP1 archive duration comparison:")
+    print(df_archives.round(3).to_string(index=False))
+
+    if df_ambiguous.empty:
+        print("\nNo ambiguous fragments found.")
+        return
+
+    print("\nAmbiguous timestamp classification:")
+    print(df_ambiguous["ambiguity_type"].value_counts().to_string())
+
+    print("\nMost frequent local timestamp patterns:")
+    print(df_ambiguous["local_timestamp_pattern"].value_counts().head(15).to_string())
+
+    print("\nRepresentative ambiguous fragments:")
+    print(df_ambiguous.head(10).to_string(index=False))
+
+    # Select three representative examples
+    selected = []
+
+    for reason in df_ambiguous["ambiguity_type"].unique():
+
+        candidates = [e for e in examples if e["reason"] == reason]
+        selected.append(candidates[len(candidates) // 2])
+
+    for index in np.linspace(0, len(examples) - 1, 3, dtype=int):
+
+        example = examples[index]
+
+        if not any(
+            e["filename"] == example["filename"]
+            and e["fragment_index"] == example["fragment_index"]
+            for e in selected
+        ):
+            selected.append(example)
+
+        if len(selected) >= 3:
+            break
+
+    # Compare three reconstruction approaches
+    for plot_id, example in enumerate(selected[:3], start=1):
+
+        window = example["window"]
+
+        fig, axes = plt.subplots(3, 1, figsize=(18, 10), sharey=True)
+
+        sequential_start = window["timestamp_before_v5"].iloc[0]
+
+        for number, row in enumerate(window.itertuples(index=False)):
+
+            fs = float(row.sample_rate_hz)
+
+            if fs <= 0:
+                continue
+
+            raw = np.asarray(row.raw_values, dtype=float).copy()
+            raw[np.isin(raw, [-32767, -32768])] = np.nan
+
+            pressure = raw * row.gain_corrected + row.offset
+            elapsed = pd.to_timedelta(np.arange(len(raw)) / fs, unit="s")
+
+            starts = [
+                row.timestamp_before_v5,
+                row.timestamp,
+                sequential_start
+            ]
+
+            color = plt.get_cmap("tab10")(number % 10)
+
+            for ax, timestamp in zip(axes, starts):
+
+                ax.plot(timestamp + elapsed, pressure, color=color, linewidth=1.2, label=f"Fragment {number + 1}")
+                ax.axvline(timestamp, color=color, linestyle=":", alpha=0.4)
+
+            sequential_start += pd.to_timedelta(len(raw) / fs, unit="s")
+
+        titles = [
+            "A. Original timestamp alignment",
+            "B. V5 local timestamp correction",
+            "C. Sequential samples in decoder order (diagnostic only)"
+        ]
+
+        for ax, title in zip(axes, titles):
+
+            ax.set_title(title)
+            ax.set_ylabel("Pressure (mmHg)")
+            ax.set_xlabel("MOVER local recording time")
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S", tz=TIMEZONE))
+            ax.grid(alpha=0.2)
+
+        axes[0].legend(loc="upper right", ncol=5, fontsize=8)
+
+        fig.suptitle(
+            f"INVP1 ambiguous timestamp investigation | {LOG_ID}\n"
+            f"{example['filename']}\n"
+            f"{example['reason']}",
+            fontsize=13
+        )
+
+        fig.tight_layout(rect=[0, 0, 1, 0.94])
+
+        output = OUTPUT_DIR / f"{LOG_ID}_ambiguous_{plot_id:02d}.png"
+        fig.savefig(output, dpi=150, bbox_inches="tight")
+        plt.close(fig)
+
+        print(f"Exported: {output}")
+
+    print(f"\nTotal ambiguous fragments: {len(df_ambiguous):,}")
+    print(f"Output: {OUTPUT_DIR}")
+
+
+def investigate_invp1_v6():
+    """Compare V5 and V6 timestamp correction."""
+
+    import contextlib
+    import os
+    from pathlib import Path
+    from waveform_decode import standardise_surgical_timestamps
+    from mover_waveform_validation import (
+        load_art_segments_for_screening,
+        correct_invp1_fragment_timestamps,
+        correct_invp1_fragment_timestamps_v6,
+        screen_invp1_coverage
+    )
+
+    LOG_IDS = [
+        "23cb3cfb8e200e1e",
+        "907cf38260bf93d1",
+        "e60aa5a5e7a0d6b1",
+        "a2022b239bc2831e",
+        "9880c6e0e8dfc011",
+        "2ab8ecd48591140b"
+    ]
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "INVP1_timestamp_correction_v6"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    records = []
+    corrections = []
+
+    for log_id in tqdm(LOG_IDS, desc="INVP1 V6 validation", unit="procedure"):
+
+        files = df.loc[df["LOG_ID"] == log_id]
+        in_values = files["IN_OR_DTTM"].dropna().unique()
+        out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+        if len(in_values) != 1 or len(out_values) != 1:
+            raise ValueError(f"{log_id}: Inconsistent surgical timestamps")
+
+        boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+        in_or = boundaries["IN_OR_UTC"]
+        out_or = boundaries["OUT_OR_UTC"]
+        surgery_sec = boundaries["surgery_sec"]
+
+        segments = load_art_segments_for_screening(files)
+        segments = segments.loc[segments["channel"] == "INVP1"].copy()
+
+        v5, _ = correct_invp1_fragment_timestamps(segments)
+        v6, stats = correct_invp1_fragment_timestamps_v6(segments)
+
+        corrections.append({"LOG_ID": log_id, **stats})
+
+        methods = [
+            ("V5_timestamp_corrected", v5),
+            ("V6_bidirectional_corrected", v6)
+        ]
+
+        for method, data in methods:
+
+            with open(os.devnull, "w") as quiet:
+                with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+                    intervals = screen_invp1_coverage(
+                        data, in_or, out_or,
+                        return_intervals=True,
+                        timestamp_aligned=True
+                    )
+
+            observed_sec = float(intervals["duration_sec"].sum()) if not intervals.empty else 0.0
+
+            if not np.isfinite(observed_sec) or not 0 <= observed_sec <= surgery_sec + 1e-6:
+                raise ValueError(f"{log_id}: Invalid observed MAP duration")
+
+            records.append({
+                "LOG_ID": log_id,
+                "method": method,
+                "corrected_fragments": int(data["timestamp_corrected"].sum()),
+                "observed_MAP_sec": observed_sec,
+                "MAP_coverage_pct": 100 * observed_sec / surgery_sec,
+                "SQA_pass": observed_sec > 0
+            })
+
+    df_results = pd.DataFrame(records)
+    df_corrections = pd.DataFrame(corrections)
+
+    print("\nV6 timestamp correction summary:")
+    print(df_corrections.set_index("LOG_ID").T.to_string())
+
+    print("\nINVP1 reconstruction comparison:")
+    print(df_results.round(3).to_string(index=False))
+
+    df_results.to_csv(OUTPUT_DIR / "INVP1_V6_comparison.csv", index=False)
+    df_corrections.to_csv(OUTPUT_DIR / "INVP1_V6_corrections.csv", index=False)
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+
+def validate_invp1_v6_random(sample_size=20, random_seed=42):
+    """Validate INVP1 V6 reconstruction on a stratified random cohort."""
+
+    import contextlib
+    import os
+    from pathlib import Path
+    from waveform_decode import standardise_surgical_timestamps
+    from mover_waveform_validation import (
+        load_art_segments_for_screening,
+        correct_invp1_fragment_timestamps_v6,
+        screen_invp1_coverage
+    )
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "INVP1_V6_random_validation"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    BASELINE_CSV = Path(WAVEFORM_VALIDATION_DIR_M) / "ART_final_v3" / "ART_features.csv"
+    CHECKPOINT_CSV = OUTPUT_DIR / f"INVP1_V6_checkpoint_seed{random_seed}.csv"
+
+    EXCLUDED_IDS = [
+        "23cb3cfb8e200e1e",
+        "907cf38260bf93d1",
+        "e60aa5a5e7a0d6b1",
+        "a2022b239bc2831e",
+        "9880c6e0e8dfc011",
+        "2ab8ecd48591140b"
+    ]
+
+    if sample_size <= 0 or sample_size % 2 != 0:
+        raise ValueError("sample_size must be a positive even number")
+
+    # 1. Select stratified random cohort
+    baseline = pd.read_csv(BASELINE_CSV, dtype={"LOG_ID": str})
+
+    if baseline["LOG_ID"].duplicated().any():
+        raise ValueError("Duplicate LOG_ID in baseline registry")
+
+    available = baseline["INVP1_available"].astype(str).str.lower().isin(["true", "1", "1.0"])
+    baseline = baseline.loc[available & ~baseline["LOG_ID"].isin(EXCLUDED_IDS)].copy()
+    baseline["INVP1_observed_sec"] = pd.to_numeric(baseline["INVP1_observed_sec"], errors="coerce")
+    baseline = baseline.loc[baseline["INVP1_observed_sec"].notna()].copy()
+
+    baseline["group"] = np.where(baseline["INVP1_observed_sec"] > 0, "Pass", "Fail")
+    baseline = baseline.sort_values("LOG_ID")
+
+    samples = []
+
+    for group in ["Pass", "Fail"]:
+
+        candidates = baseline.loc[baseline["group"] == group]
+
+        if len(candidates) < sample_size // 2:
+            raise ValueError(f"Insufficient {group} candidates")
+
+        selected = candidates.sample(frac=1, random_state=random_seed).head(sample_size // 2)
+        samples.append(selected)
+
+        print(f"INVP1 | {group}: {len(candidates):,} candidates, {len(selected)} selected")
+
+    cohort = pd.concat(samples, ignore_index=True)
+    cohort.to_csv(OUTPUT_DIR / f"INVP1_V6_cohort_{sample_size}.csv", index=False)
+
+    # 2. Load aligned waveform inventory
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df = df.loc[df["LOG_ID"].isin(cohort["LOG_ID"])]
+    grouped = df.groupby("LOG_ID", sort=False)
+
+    # 3. Resume previously completed procedures
+    records = {}
+
+    if CHECKPOINT_CSV.exists():
+
+        previous = pd.read_csv(CHECKPOINT_CSV, dtype={"LOG_ID": str})
+
+        if previous["LOG_ID"].duplicated().any():
+            raise ValueError("Duplicate LOG_ID in checkpoint")
+
+        records = {
+            row["LOG_ID"]: row
+            for row in previous.to_dict("records")
+            if pd.isna(row["error"])
+        }
+
+    pending = cohort.loc[~cohort["LOG_ID"].isin(records)].copy()
+
+    print(f"\nTotal selected LOG_IDs: {len(cohort)}")
+    print(f"Previously completed: {len(cohort) - len(pending)}")
+    print(f"Pending: {len(pending)}")
+
+    # 4. Validate MAP interval integrity
+    def validate_map_intervals(intervals, surgery_sec):
+
+        if intervals.empty:
+            return 0.0
+
+        intervals = intervals.sort_values("start_sec")
+        starts = intervals["start_sec"].to_numpy(dtype=float)
+        ends = intervals["end_sec"].to_numpy(dtype=float)
+        durations = intervals["duration_sec"].to_numpy(dtype=float)
+
+        if not np.isfinite(np.concatenate([starts, ends, durations])).all():
+            raise ValueError("Non-finite MAP intervals")
+
+        if np.any(ends <= starts) or np.any(durations <= 0):
+            raise ValueError("Invalid MAP interval duration")
+
+        if not np.allclose(durations, ends - starts, rtol=0, atol=1e-6):
+            raise ValueError("MAP interval duration mismatch")
+
+        if np.any(starts < -1e-6) or np.any(ends > surgery_sec + 1e-6):
+            raise ValueError("MAP intervals outside surgery")
+
+        if len(starts) > 1:
+            if np.any(starts[1:] < np.maximum.accumulate(ends)[:-1] - 1e-6):
+                raise ValueError("Overlapping MAP intervals")
+
+        observed_sec = float(durations.sum())
+
+        if observed_sec > surgery_sec + 1e-6:
+            raise ValueError("MAP duration exceeds surgery duration")
+
+        return observed_sec
+
+    # 5. Compare V4 and V6 reconstruction
+    progress = tqdm(
+        pending.itertuples(index=False),
+        total=len(pending),
+        desc="INVP1 V6 random validation",
+        unit="procedure"
+    )
+
+    for row in progress:
+
+        log_id = row.LOG_ID
+
+        result = {
+            "LOG_ID": log_id,
+            "group": row.group,
+            "surgery_sec": np.nan,
+            "V3_MAP_sec": row.INVP1_observed_sec,
+            "V4_MAP_sec": np.nan,
+            "V6_MAP_sec": np.nan,
+            "V4_coverage_pct": np.nan,
+            "V6_coverage_pct": np.nan,
+            "V6_vs_V4_pp": np.nan,
+            "V6_vs_V3_sec": np.nan,
+            "V4_SQA_pass": np.nan,
+            "V6_SQA_pass": np.nan,
+            "error": None
+        }
+
+        try:
+
+            files = grouped.get_group(log_id)
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or = boundaries["IN_OR_UTC"]
+            out_or = boundaries["OUT_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            result["surgery_sec"] = surgery_sec
+
+            # Decode waveform only once
+            segments = load_art_segments_for_screening(files)
+            segments = segments.loc[segments["channel"] == "INVP1"].copy()
+
+            if segments.empty:
+                raise ValueError("No INVP1 waveform")
+
+            v6, stats = correct_invp1_fragment_timestamps_v6(segments)
+
+            result.update({
+                "total_fragments": len(segments),
+                **stats
+            })
+
+            methods = [
+                ("V4", segments),
+                ("V6", v6)
+            ]
+
+            for method, data in methods:
+
+                with open(os.devnull, "w") as quiet:
+                    with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+
+                        intervals = screen_invp1_coverage(
+                            data, in_or, out_or,
+                            return_intervals=True,
+                            timestamp_aligned=True
+                        )
+
+                observed_sec = validate_map_intervals(intervals, surgery_sec)
+
+                result[f"{method}_MAP_sec"] = observed_sec
+                result[f"{method}_coverage_pct"] = 100 * observed_sec / surgery_sec
+                result[f"{method}_SQA_pass"] = observed_sec > 0
+
+            result["V6_vs_V4_pp"] = result["V6_coverage_pct"] - result["V4_coverage_pct"]
+            result["V6_vs_V3_sec"] = result["V6_MAP_sec"] - result["V3_MAP_sec"]
+
+            progress.set_postfix({
+                "V4": f"{result['V4_coverage_pct']:.2f}%",
+                "V6": f"{result['V6_coverage_pct']:.2f}%"
+            })
+
+        except Exception as exc:
+
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            tqdm.write(f"ERROR {log_id}: {result['error']}")
+
+        records[log_id] = result
+
+        # Save checkpoint after each procedure
+        temp_path = CHECKPOINT_CSV.with_suffix(".tmp.csv")
+        pd.DataFrame(records.values()).to_csv(temp_path, index=False)
+        os.replace(temp_path, CHECKPOINT_CSV)
+
+    # 6. Compile validation results
+    results = pd.DataFrame(records.values())
+    results = results.loc[results["LOG_ID"].isin(cohort["LOG_ID"])].copy()
+
+    errors = results.loc[results["error"].notna()].copy()
+    valid = results.loc[results["error"].isna()].copy()
+
+    results.to_csv(OUTPUT_DIR / f"INVP1_V6_results_{sample_size}.csv", index=False)
+    errors.to_csv(OUTPUT_DIR / f"INVP1_V6_errors_{sample_size}.csv", index=False)
+
+    if valid.empty:
+        print("\nNo successful evaluations")
+        return results
+
+    # 7. Compare SQA status
+    v4_pass = valid["V4_MAP_sec"] > 0
+    v6_pass = valid["V6_MAP_sec"] > 0
+
+    valid["status_change"] = np.select(
+        [
+            v4_pass & v6_pass,
+            ~v4_pass & v6_pass,
+            v4_pass & ~v6_pass
+        ],
+        [
+            "Both_pass",
+            "Recovered_by_V6",
+            "Lost_by_V6"
+        ],
+        default="Both_fail"
+    )
+
+    columns = [
+        "LOG_ID", "group",
+        "V3_MAP_sec", "V4_MAP_sec", "V6_MAP_sec",
+        "V4_coverage_pct", "V6_coverage_pct",
+        "V6_vs_V4_pp", "status_change"
+    ]
+
+    print("\nIndividual INVP1 reconstruction comparison:")
+    print(valid[columns].round(3).to_string(index=False))
+
+    print("\nSQA status comparison:")
+    print(pd.crosstab(valid["group"], valid["status_change"], margins=True).to_string())
+
+    # 8. Aggregate performance
+    summary = valid.groupby("group").agg(
+        LOG_IDs=("LOG_ID", "nunique"),
+        V3_MAP_sec=("V3_MAP_sec", "sum"),
+        V4_MAP_sec=("V4_MAP_sec", "sum"),
+        V6_MAP_sec=("V6_MAP_sec", "sum"),
+        V4_median_coverage=("V4_coverage_pct", "median"),
+        V6_median_coverage=("V6_coverage_pct", "median"),
+        median_coverage_change_pp=("V6_vs_V4_pp", "median"),
+        corrected_fragments=("V6_corrected_fragments", "sum")
+    )
+
+    print("\nAggregate INVP1 reconstruction comparison:")
+    print(summary.round(3).to_string())
+
+    print("\nCoverage changes:")
+    print(f"Improved: {(valid['V6_vs_V4_pp'] > 1e-6).sum()}")
+    print(f"Unchanged: {np.isclose(valid['V6_vs_V4_pp'], 0, atol=1e-6).sum()}")
+    print(f"Reduced: {(valid['V6_vs_V4_pp'] < -1e-6).sum()}")
+
+    print("\nOverall SQA comparison:")
+    print(f"V4 pass: {v4_pass.sum()}/{len(valid)}")
+    print(f"V6 pass: {v6_pass.sum()}/{len(valid)}")
+    print(f"Recovered by V6: {(~v4_pass & v6_pass).sum()}")
+    print(f"Lost by V6: {(v4_pass & ~v6_pass).sum()}")
+
+    print(f"\nCompleted: {len(valid)}/{sample_size}")
+    print(f"Errors: {len(errors)}")
+
+    if not errors.empty:
+        print(errors[["LOG_ID", "error"]].to_string(index=False))
+
+    valid.to_csv(OUTPUT_DIR / f"INVP1_V6_validated_{sample_size}.csv", index=False)
+    summary.to_csv(OUTPUT_DIR / f"INVP1_V6_summary_{sample_size}.csv")
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+
+    return results
+
 ################################
 # Main
 ################################
 if __name__ == "__main__":
-
-    parser = argparse.ArgumentParser(description=__doc__)
-
-    parser.add_argument(
-        "--test",
-        choices=[
-            "rejection",
-            "alignment",
-            "timezone",
-            "standardisation",
-            "fragment_timestamp",
-            "daylight_saving",
-            "procedure_timestamp",
-            "dst_audit",
-            "verify_timestamp",
-            "without_autocorrelation",
-            "pressure_plausibility",
-            "art_raw_quality",
-            "ge_art_failed_waveforms",
-            "ge_art_passed_waveforms",
-            "inspect_ge_art_event_assessability"
-        ],
-        default="inspect_ge_art_event_assessability"
-    )
-
-    parser.add_argument(
-        "--failed",
-        type=int,
-        default=100
-    )
-
-    parser.add_argument(
-        "--passed",
-        type=int,
-        default=20
-    )
-
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=42
-    )
-
-    args = parser.parse_args()
-
-    if args.failed < 1 or args.passed < 1:
-        parser.error("Both sample sizes must be positive")
-
-    if args.test == "rejection":
-        investigate_ge_art_rejection(
-            args.failed,
-            args.passed,
-            args.seed
-        )
-
-    elif args.test == "alignment":
-        inspect_ge_art_surgical_alignment()
-
-    elif args.test == "timezone":
-        inspect_archive_timezone()
-
-    elif args.test == "standardisation":
-        inspect_timestamp_standardisation()
-
-    elif args.test == "fragment_timestamp":
-        inspect_fragment_timestamp_standardisation()
-
-    elif args.test == "daylight_saving":
-        inspect_daylight_saving_transition()
-
-    elif args.test == "procedure_timestamp":
-        inspect_procedure_timestamps()
-
-    elif args.test == "dst_audit":
-        inspect_full_cohort_daylight_saving()
-
-    elif args.test == "verify_timestamp":
-        verify_timestamp_update()
-
-    elif args.test == "without_autocorrelation":
-        investigate_ge_art_without_autocorrelation()
-
-    elif args.test == "pressure_plausibility":
-        investigate_ge_art_pressure_plausibility()
-
-    elif args.test == "art_raw_quality":
-        inspect_art_raw_quality(n_per_group=20, random_state=args.seed)
-
-    elif args.test == "ge_art_failed_waveforms":
-        investigate_ge_art_failed_waveforms(n_examples=5)
-
-    elif args.test == "ge_art_passed_waveforms":
-        inspect_ge_art_passed_waveforms(n_examples=5)
-
-    elif args.test == "inspect_ge_art_event_assessability":
-        inspect_ge_art_passed_waveforms(n_per_group=10)
+    validate_invp1_v6_random(sample_size=100)

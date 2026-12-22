@@ -12221,15 +12221,263 @@ def load_art_segments_v4(df_files):
 
 
 
+def correct_invp1_fragment_timestamps(df_segments):
+    """Correct locally compensated INVP1 timestamp discrepancies."""
+
+    df = df_segments.copy().reset_index(drop=True)
+    df["timestamp_before_v5"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+    shifts = np.zeros(len(df), dtype=np.int8)
+
+    ONE_SEC_NS = 1_000_000_000
+    EXPECTED_FS = 100
+    EXPECTED_POINTS = 100
+    INVALID_VALUES = [-32767, -32768]
+
+    stats = {
+        "candidate_corrections": 0,
+        "corrected_fragments": 0,
+        "ambiguous_timing": 0,
+        "ineligible_payload": 0,
+        "duplicate_payload": 0,
+        "seam_failure": 0
+    }
+
+    # Preserve decoder-returned order within each archive
+    invp1 = df.loc[df["channel"] == "INVP1"]
+
+    for filename, group in invp1.groupby("filename", sort=False):
+
+        indices = group.index.to_numpy()
+        timestamps = group["timestamp_before_v5"].astype("int64").to_numpy()
+        raw_values = group["raw_values"].tolist()
+        rates = group["sample_rate_hz"].to_numpy(dtype=float)
+        gains = group["gain_corrected"].to_numpy(dtype=float)
+        offsets = group["offset"].to_numpy(dtype=float)
+
+        if len(group) < 3:
+            continue
+
+        # Detect duplicate timestamp followed by compensating gap
+        gaps = np.diff(timestamps)
+        candidates = np.flatnonzero(
+            (gaps[:-1] == 0) & (gaps[1:] == 2 * ONE_SEC_NS)
+        ) + 1
+
+        for i in candidates:
+
+            stats["candidate_corrections"] += 1
+
+            # Avoid ambiguous correction direction
+            if i >= 2:
+                previous_gap = timestamps[i - 1] - timestamps[i - 2]
+                if previous_gap == 2 * ONE_SEC_NS and shifts[indices[i - 2]] == 0:
+                    stats["ambiguous_timing"] += 1
+                    continue
+
+            # Restrict correction to integer-second timestamps
+            if timestamps[i] % ONE_SEC_NS != 0:
+                stats["ineligible_payload"] += 1
+                continue
+
+            # Restrict correction to native one-second INVP1 fragments
+            local = slice(i - 1, i + 2)
+            arrays = [np.asarray(raw, dtype=float) for raw in raw_values[local]]
+
+            if (
+                not np.all(rates[local] == EXPECTED_FS)
+                or not all(len(raw) == EXPECTED_POINTS for raw in arrays)
+                or not np.isfinite(gains[local]).all()
+                or not np.isfinite(offsets[local]).all()
+                or not np.all(gains[local] > 0)
+                or not all(
+                    np.isfinite(raw).all()
+                    and not np.isin(raw, INVALID_VALUES).any()
+                    and np.ptp(raw) > 0
+                    for raw in arrays
+                )
+            ):
+                stats["ineligible_payload"] += 1
+                continue
+
+            # Do not reposition identical waveform payloads
+            if np.array_equal(arrays[0], arrays[1]) or np.array_equal(arrays[1], arrays[2]):
+                stats["duplicate_payload"] += 1
+                continue
+
+            # Apply existing calibration for seam assessment only
+            signals = [
+                raw * gain + offset
+                for raw, gain, offset in zip(arrays, gains[local], offsets[local])
+            ]
+            left, middle, right = signals
+
+            # Compare fragment boundaries with native sample variation
+            native_changes = np.concatenate([
+                np.abs(np.diff(signal)) for signal in signals
+            ])
+            seam_limit = max(2.0, 3.0 * np.percentile(native_changes, 95))
+            left_seam = abs(left[-1] - middle[0])
+            right_seam = abs(middle[-1] - right[0])
+
+            if max(left_seam, right_seam) > seam_limit:
+                stats["seam_failure"] += 1
+                continue
+
+            # Move only the duplicated fragment forward by one second
+            shifts[indices[i]] = 1
+            stats["corrected_fragments"] += 1
+
+    # Preserve original timestamps and waveform payloads
+    df["timestamp_shift_sec"] = shifts
+    df["timestamp_corrected"] = shifts != 0
+    df["timestamp"] = df["timestamp_before_v5"] + pd.to_timedelta(shifts, unit="s")
+
+    return df, stats
+
+
+
+def correct_invp1_fragment_timestamps_v6(df_segments):
+    """Extend V5 with backward correction of balanced timestamp discrepancies."""
+
+    df, stats = correct_invp1_fragment_timestamps(df_segments)
+    shifts = df["timestamp_shift_sec"].to_numpy(copy=True)
+
+    ONE_SEC_NS = 1_000_000_000
+    EXPECTED_FS = 100
+    EXPECTED_POINTS = 100
+    INVALID_VALUES = [-32767, -32768]
+
+    stats["V5_corrected_fragments"] = stats["corrected_fragments"]
+    stats["backward_candidates"] = 0
+    stats["backward_corrected"] = 0
+    stats["backward_ineligible"] = 0
+    stats["backward_seam_failure"] = 0
+    stats["unbalanced_timing_runs"] = 0
+    stats["conflicting_corrections"] = 0
+
+    invp1 = df.loc[df["channel"] == "INVP1"]
+
+    for filename, group in invp1.groupby("filename", sort=False):
+
+        indices = group.index.to_numpy()
+        timestamps = group["timestamp_before_v5"].astype("int64").to_numpy()
+        raw_values = group["raw_values"].tolist()
+        rates = group["sample_rate_hz"].to_numpy(dtype=float)
+        gains = group["gain_corrected"].to_numpy(dtype=float)
+        offsets = group["offset"].to_numpy(dtype=float)
+
+        gaps = np.diff(timestamps)
+
+        # Identify consecutive duplicate and two-second timestamp intervals
+        anomalies = np.flatnonzero(
+            (gaps == 0) | (gaps == 2 * ONE_SEC_NS)
+        )
+
+        if len(anomalies) == 0:
+            continue
+
+        runs = np.split(anomalies, np.flatnonzero(np.diff(anomalies) != 1) + 1)
+
+        for run in runs:
+
+            start = run[0]
+            end = run[-1] + 1
+
+            # Compare original timestamps with a native one-second sequence
+            actual = timestamps[start:end + 1] - timestamps[start]
+            expected = np.arange(end - start + 1) * ONE_SEC_NS
+            adjustment = (expected - actual) / ONE_SEC_NS
+
+            # Require both ends of the local sequence to remain unchanged
+            if adjustment[-1] != 0 or np.max(np.abs(adjustment)) > 1:
+                stats["unbalanced_timing_runs"] += 1
+                continue
+
+            # Require native one-second fragments throughout the run
+            if not np.all(rates[start:end + 1] == EXPECTED_FS):
+                continue
+
+            if not all(len(raw) == EXPECTED_POINTS for raw in raw_values[start:end + 1]):
+                continue
+
+            # Do not overwrite conflicting V5 corrections
+            existing = shifts[indices[start:end + 1]]
+
+            if np.any((existing != 0) & (existing != adjustment)):
+                stats["conflicting_corrections"] += 1
+                continue
+
+            # Assess fragments requiring backward correction
+            candidates = np.flatnonzero(adjustment == -1) + start
+
+            for i in candidates:
+
+                stats["backward_candidates"] += 1
+
+                if i == 0 or i == len(group) - 1:
+                    stats["backward_ineligible"] += 1
+                    continue
+
+                local = slice(i - 1, i + 2)
+                arrays = [np.asarray(raw, dtype=float) for raw in raw_values[local]]
+
+                if (
+                    not np.all(rates[local] == EXPECTED_FS)
+                    or not all(len(raw) == EXPECTED_POINTS for raw in arrays)
+                    or not np.isfinite(gains[local]).all()
+                    or not np.isfinite(offsets[local]).all()
+                    or not np.all(gains[local] > 0)
+                    or not all(
+                        np.isfinite(raw).all()
+                        and not np.isin(raw, INVALID_VALUES).any()
+                        and np.ptp(raw) > 0
+                        for raw in arrays
+                    )
+                    or np.array_equal(arrays[0], arrays[1])
+                    or np.array_equal(arrays[1], arrays[2])
+                ):
+                    stats["backward_ineligible"] += 1
+                    continue
+
+                # Apply existing calibration for seam assessment only
+                signals = [
+                    raw * gain + offset
+                    for raw, gain, offset in zip(arrays, gains[local], offsets[local])
+                ]
+                left, middle, right = signals
+
+                native_changes = np.concatenate([
+                    np.abs(np.diff(signal)) for signal in signals
+                ])
+
+                seam_limit = max(2.0, 3.0 * np.percentile(native_changes, 95))
+                left_seam = abs(left[-1] - middle[0])
+                right_seam = abs(middle[-1] - right[0])
+
+                if max(left_seam, right_seam) > seam_limit:
+                    stats["backward_seam_failure"] += 1
+                    continue
+
+                # Move fragment backward by one second
+                shifts[indices[i]] = -1
+                stats["backward_corrected"] += 1
+
+    # Preserve original waveform samples and timestamp provenance
+    df["timestamp_shift_sec"] = shifts
+    df["timestamp_corrected"] = shifts != 0
+    df["timestamp"] = df["timestamp_before_v5"] + pd.to_timedelta(shifts, unit="s")
+
+    stats["V6_corrected_fragments"] = int(np.count_nonzero(shifts))
+
+    return df, stats
+
+
+
+
+
+
 ################################
 # Main
 ################################
 if __name__ == "__main__":
-
-    df_art_selection = (
-        screen_art_channels_full_cohort(
-            checkpoint_every=10,
-            retry_errors=False,
-            min_coverage_pct=0.0
-        )
-    )
+    correct_invp1_fragment_timestamps_v6()
