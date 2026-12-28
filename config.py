@@ -2,9 +2,41 @@ import os,sys
 sys.path.append(os.path.dirname(os.path.dirname(__file__)))
 
 # General parameters
-
 OP_THRESHOLD = 0.90 # Threshold for selecting patients with at least 90% of clean data
 OUTPUT_FOLDERNAME = os.path.join(os.path.expanduser('~'), "DataSet")
+
+# BASE DIRS
+BASE_DIR = '/mnt/ssd/'
+DATA_FOLDER_KAROLINSKA = os.path.join(BASE_DIR, 'Karolinska')
+DATA_FOLDER_MOVER = os.path.join(BASE_DIR, 'Mover')
+PROJECT_DIR = os.path.join(BASE_DIR, 'caleb', 'aki', 'Model', 'PredictComplications')
+CACHE_PATH = os.path.join(BASE_DIR, 'caleb', 'aki', 'cache') # for loading creatinine lab data MOVER 
+
+# Consolidated dataset
+PARQUET_M_PREPROCESSED = os.path.join(CACHE_PATH, "mover_preprocessed.parquet")
+CSV_M_PREPROCESSED = os.path.join(CACHE_PATH, "mover_preprocessed.csv")
+
+# Dataset splitting
+CSV_M_SPLIT = os.path.join(CACHE_PATH, "mover_split.csv")
+
+PARQUET_M_TRAIN = os.path.join(CACHE_PATH, "mover_train.parquet")
+PARQUET_M_VAL = os.path.join(CACHE_PATH, "mover_val.parquet")
+PARQUET_M_TEST = os.path.join(CACHE_PATH, "mover_test.parquet")
+
+# Missing data imputation
+PARQUET_M_TRAIN_IMPUTED = os.path.join(CACHE_PATH, "mover_train_imputed.parquet")
+PARQUET_M_VAL_IMPUTED = os.path.join(CACHE_PATH, "mover_val_imputed.parquet")
+PARQUET_M_TEST_IMPUTED = os.path.join(CACHE_PATH, "mover_test_imputed.parquet")
+
+JOBLIB_M_IMPUTER = os.path.join(CACHE_PATH, "mover_imputer.joblib")
+
+
+# Feature standardisation
+PARQUET_M_TRAIN_SCALED = os.path.join(CACHE_PATH, "mover_train_scaled.parquet")
+PARQUET_M_VAL_SCALED = os.path.join(CACHE_PATH, "mover_val_scaled.parquet")
+PARQUET_M_TEST_SCALED = os.path.join(CACHE_PATH, "mover_test_scaled.parquet")
+
+JOBLIB_M_SCALER = os.path.join(CACHE_PATH, "mover_scaler.joblib")
 
 
 # Timestamp standardisation
@@ -21,12 +53,7 @@ OPTIMIZATION_METRIC = 'F1'   # Metric used for threshold tuning and hyperparamet
 TEST_SET_SIZE = 0.20
 N_KFOLD = 5
 
-# BASE DIRS
-BASE_DIR = '/mnt/ssd/'
-DATA_FOLDER_KAROLINSKA = os.path.join(BASE_DIR, 'Karolinska')
-DATA_FOLDER_MOVER = os.path.join(BASE_DIR, 'Mover')
-PROJECT_DIR = os.path.join(BASE_DIR, 'caleb', 'aki', 'Model', 'PredictComplications')
-CACHE_PATH = os.path.join(BASE_DIR, 'caleb', 'aki', 'cache') # for loading creatinine lab data MOVER 
+
 
 MEASUREMENTS_DIR_M = os.path.join(DATA_FOLDER_MOVER, "flowsheets_cleaned")
 MEASUREMENTS_MEMBERS_M = [os.path.join(MEASUREMENTS_DIR_M, f'flowsheet_part{i}.csv.gz') for i in range(1, 20)] #
@@ -75,6 +102,8 @@ CSV_M_VISIT = os.path.join(TABULAR_DATA_DIR_M, "patient_visit.csv")
 CSV_M_PROCEDURE_EVENTS = os.path.join(TABULAR_DATA_DIR_M, "patient_procedure events.csv")
 CSV_M_POP_COMPLICATIONS = os.path.join(TABULAR_DATA_DIR_M, "patient_post_op_complications.csv")
 CSV_M_LAB_AVAI = os.path.join(CACHE_PATH, "mover_lab_avai.csv")
+CSV_M_LAB_FEATURES = os.path.join(CACHE_PATH, "mover_lab_features.csv")
+CSV_M_WAVEFORM_FEATURES = os.path.join(CACHE_PATH, "waveform_features_v6.csv")
 
 YAML_M_COMORBIDITIES = os.path.join(BASE_DIR,'caleb','aki','yaml','comorbidities.yaml')
 YAML_M_SURGERY = os.path.join(BASE_DIR,'caleb','aki','yaml','surgery.yaml')
@@ -87,6 +116,7 @@ PARQUET_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.parquet"
 PARQUET_M_SURGERY = os.path.join(CACHE_PATH, "mover_surgery.parquet")
 PARQUET_M_MEDICATIONS_FEATURES = os.path.join(CACHE_PATH, "mover_medications.parquet")
 PARQUET_M_LABS = os.path.join(CACHE_PATH, "patient_labs.parquet")
+PARQUET_M_LAB_FEATURES = os.path.join(CACHE_PATH, "mover_lab_features.parquet")
 PARQUET_M_LAB_COUNTS = os.path.join(CACHE_PATH, "mover_lab_counts.parquet")
 PARQUET_M_HEMO = os.path.join(CACHE_PATH, "mover_hemo.parquet") # Measurement inventory
 PARQUET_M_HEMO_DUP = os.path.join(CACHE_PATH, "mover_hemo_dup.parquet") # deduplication of haemodynamic data
@@ -116,6 +146,10 @@ CSV_M_WAVE_FEATURE_ERRORS = os.path.join(CACHE_PATH, "mover_wave_feature_errors.
 CSV_M_HEMO_SUMMARY = os.path.join(CACHE_PATH, "mover_hemo_summary.csv")
 CSV_M_ART_CHANNEL_SELECTION = os.path.join(WAVEFORM_VALIDATION_DIR_M, "ART_channel_selection","ART_channel_selection.csv")
 
+# Consolidated dataset
+PARQUET_M_PREPROCESSED = os.path.join(CACHE_PATH, "mover_preprocessed.parquet")
+CSV_M_PREPROCESSED = os.path.join(CACHE_PATH, "mover_preprocessed.csv")
+CSV_M_WAVEFORM_FEATURES = os.path.join(CACHE_PATH, "waveform_features_v6.csv")
 
 # YAML files
 YAML_UNIT_CONVERSIONS = os.path.join(BASE_DIR,'caleb','aki','yaml','unit_conversions.yaml')

@@ -36,7 +36,7 @@ RUN_AKI_CLASSIFICATION = False
 RUN_COMORBIDITY = False
 RUN_SURGERY = False
 RUN_MEDICATIONS = False
-RUN_LABORATORY = False
+RUN_LABORATORY = True
 RUN_HEMO = False
 RUN_WAVEFORM_EXPLORE = False
 RUN_WAVEFORM = False
@@ -772,6 +772,47 @@ if RUN_LABORATORY:
 
     print(f"Total laboratory records: {len(df_labs):,}")
 
+    #df_lab_units = inspect_lab_units(df_labs)
+    #print("\nLaboratory measurement units:")
+    #print(df_lab_units.to_string(index=False))
+
+
+    ################################
+    # Extract laboratory predictors
+    ################################
+
+    df_lab_features = extract_lab_features(
+        df_cohort,
+        df_labs,
+        preop_days=30,
+        postop_days=30
+    )
+
+    print("\nLaboratory feature DataFrame:")
+    print(df_lab_features.head().to_string(index=False))
+
+    print("\nLaboratory feature validation:")
+    print(f"Shape: {df_lab_features.shape}")
+    print(f"Unique patients: {df_lab_features['MRN'].nunique():,}")
+    print(f"Unique surgeries: {df_lab_features['LOG_ID'].nunique():,}")
+    print(f"Duplicated LOG_IDs: {df_lab_features['LOG_ID'].duplicated().sum()}")
+
+    print("\nLaboratory feature missingness (%):")
+    print(
+        df_lab_features
+        .drop(columns=["MRN", "LOG_ID"])
+        .isna()
+        .mean()
+        .mul(100)
+        .round(2)
+        .to_string()
+    )
+
+    df_lab_features.to_parquet(PARQUET_M_LAB_FEATURES, index=False)
+
+    df_lab_features.to_csv(CSV_M_LAB_FEATURES, index=False)
+
+
     ################################
     ## Laboratory availability
     ################################
@@ -779,8 +820,8 @@ if RUN_LABORATORY:
     df_lab_avai, df_lab_counts = analyse_lab_avai(
         df_cohort,
         df_labs,
-        preop_days=7,
-        postop_days=7
+        preop_days=30,
+        postop_days=30
     )
 
     # Export results

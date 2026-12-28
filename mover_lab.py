@@ -179,3 +179,236 @@ def analyse_lab_avai(
             ] = counts
 
     return pd.DataFrame(results), df_lab_counts
+
+
+def inspect_lab_units(df_labs):
+    """Inspect measurement units across selected laboratory features."""
+
+    results = []
+
+    for feature, codes in tqdm(
+        LABORATORY_CODES.items(),
+        desc="Inspecting laboratory units"
+    ):
+
+        df_feature = df_labs.loc[
+            df_labs["LAB_CODE"].isin(codes),
+            [
+                "LAB_CODE",
+                "LAB_NAME",
+                "MEASUREMENT_UNITS",
+                "OBSERVATION_VALUE"
+            ]
+        ].copy()
+
+        df_feature["OBSERVATION_VALUE"] = pd.to_numeric(
+            df_feature["OBSERVATION_VALUE"],
+            errors="coerce"
+        )
+
+        summary = (
+            df_feature
+            .groupby(
+                ["LAB_CODE", "LAB_NAME", "MEASUREMENT_UNITS"],
+                dropna=False
+            )
+            .agg(
+                n_records=("OBSERVATION_VALUE", "size"),
+                n_numeric=("OBSERVATION_VALUE", "count"),
+                minimum=("OBSERVATION_VALUE", "min"),
+                median=("OBSERVATION_VALUE", "median"),
+                maximum=("OBSERVATION_VALUE", "max")
+            )
+            .reset_index()
+        )
+
+        summary.insert(0, "feature", feature)
+        results.append(summary)
+
+    return pd.concat(results, ignore_index=True)
+
+
+def extract_lab_features(
+    df_cohort,
+    df_labs,
+    preop_days=30,
+    postop_days=30
+):
+    """Extract latest laboratory measurements by surgical episode."""
+
+    cohort = df_cohort[
+        ["MRN", "LOG_ID", "IN_OR_DTTM", "OUT_OR_DTTM"]
+    ].drop_duplicates().copy()
+
+    if not cohort["LOG_ID"].is_unique:
+        raise ValueError("Conflicting surgical records in cohort")
+
+    cohort = cohort.reset_index(drop=True)
+
+    # Initialise laboratory feature DataFrame
+    df_lab_features = cohort[["MRN", "LOG_ID"]].copy()
+
+    # Define perioperative observation windows
+    IN_OR = pd.to_datetime(cohort["IN_OR_DTTM"])
+    OUT_OR = pd.to_datetime(cohort["OUT_OR_DTTM"])
+
+    WINDOWS = {
+        "preop": (
+            IN_OR - pd.Timedelta(days=preop_days),
+            IN_OR
+        ),
+        "intraop": (IN_OR, OUT_OR),
+        "postop": (
+            OUT_OR,
+            OUT_OR + pd.Timedelta(days=postop_days)
+        )
+    }
+
+    # Filter relevant laboratory records
+    selected_codes = [
+        code
+        for codes in LABORATORY_CODES.values()
+        for code in codes
+    ]
+
+    labs = df_labs.loc[
+        df_labs["LAB_CODE"].isin(selected_codes)
+        & df_labs["MRN"].isin(cohort["MRN"]),
+        [
+            "MRN",
+            "LAB_CODE",
+            "OBSERVATION_VALUE",
+            "COLLECTION_DATETIME",
+            "MEASUREMENT_UNITS"
+        ]
+    ].copy()
+
+    labs["OBSERVATION_VALUE"] = pd.to_numeric(
+        labs["OBSERVATION_VALUE"],
+        errors="coerce"
+    )
+
+    labs["COLLECTION_DATETIME"] = pd.to_datetime(
+        labs["COLLECTION_DATETIME"],
+        format="mixed",
+        errors="coerce"
+    )
+
+    labs["MEASUREMENT_UNITS"] = (
+        labs["MEASUREMENT_UNITS"]
+        .astype("string")
+        .str.strip()
+        .str.lower()
+    )
+
+    # Remove invalid measurements
+    labs = labs.loc[
+        np.isfinite(labs["OBSERVATION_VALUE"])
+        & labs["OBSERVATION_VALUE"].ne(9999999)
+        & labs["COLLECTION_DATETIME"].notna()
+        & labs["MEASUREMENT_UNITS"].notna()
+        & labs["MEASUREMENT_UNITS"].ne("unknown")
+    ].copy()
+
+    cohort_groups = cohort.groupby("MRN").indices
+
+    # Process each laboratory feature
+    for feature, codes in tqdm(
+        LABORATORY_CODES.items(),
+        desc="Extracting laboratory features"
+    ):
+
+        df_feature = labs.loc[
+            labs["LAB_CODE"].isin(codes)
+        ].copy()
+
+        # Retain the predominant source unit for this initial extraction.
+        # Avoid mixing laboratory values with different units.
+        unit_counts = df_feature["MEASUREMENT_UNITS"].value_counts()
+
+        if not unit_counts.empty:
+            selected_unit = unit_counts.index[0]
+
+            df_feature = df_feature.loc[
+                df_feature["MEASUREMENT_UNITS"].eq(selected_unit)
+            ].copy()
+
+            print(f"\n{feature}: {selected_unit}")
+
+        # Initialise output arrays
+        feature_values = {
+            phase: np.full(len(cohort), np.nan)
+            for phase in WINDOWS
+        }
+
+        # Extract independently for each patient's surgeries
+        for mrn, group in df_feature.groupby("MRN", sort=False):
+
+            indices = cohort_groups.get(mrn)
+
+            if indices is None:
+                continue
+
+            group = group.drop_duplicates(
+                subset=["COLLECTION_DATETIME", "OBSERVATION_VALUE"]
+            )
+
+            # Remove ambiguous values at identical collection times
+            group = group.drop_duplicates(
+                subset=["COLLECTION_DATETIME"],
+                keep=False
+            ).sort_values("COLLECTION_DATETIME")
+
+            times = group["COLLECTION_DATETIME"].to_numpy(
+                dtype="datetime64[ns]"
+            )
+
+            values = group["OBSERVATION_VALUE"].to_numpy(
+                dtype=float
+            )
+
+            for phase, (start, end) in WINDOWS.items():
+
+                starts = start.iloc[indices].to_numpy(
+                    dtype="datetime64[ns]"
+                )
+
+                ends = end.iloc[indices].to_numpy(
+                    dtype="datetime64[ns]"
+                )
+
+                # Postoperative upper boundary is inclusive
+                side = "right" if phase == "postop" else "left"
+
+                positions = np.searchsorted(
+                    times, ends, side=side
+                ) - 1
+
+                valid = positions >= 0
+
+                valid_indices = indices[valid]
+                valid_positions = positions[valid]
+
+                within_window = (
+                    times[valid_positions] >= starts[valid]
+                )
+
+                feature_values[phase][
+                    valid_indices[within_window]
+                ] = values[valid_positions[within_window]]
+
+        # Append feature columns
+        for phase in WINDOWS:
+
+            feature_name = f"{phase}_{feature}_last"
+
+            df_lab_features[feature_name] = feature_values[phase]
+
+            n_available = df_lab_features[feature_name].notna().sum()
+
+            print(
+                f"  {feature_name}: "
+                f"{n_available:,}/{len(cohort):,} available"
+            )
+
+    return df_lab_features
