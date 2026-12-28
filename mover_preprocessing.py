@@ -308,148 +308,413 @@ def feature_missingness(df, feature_domains):
 
 
 def consolidate_mover_features():
-    """Consolidate validated predictor exports, preserving missing values."""
+    """Consolidate all available MOVER predictor datasets."""
+
+    from config import (
+        CACHE_PATH,
+        PARQUET_M_COHORT,
+        PARQUET_M_SURGERY,
+        PARQUET_M_COMORBIDITIES,
+        PARQUET_M_MEDICATIONS_FEATURES,
+        PARQUET_M_LAB_FEATURES,
+        CSV_M_WAVEFORM_FEATURES,
+        PARQUET_M_PREPROCESSED,
+        CSV_M_PREPROCESSED
+    )
+
+    from mover_comorbidities import load_comorbidity_definitions
+    from mover_medications import load_medication_definitions
+    from mover_lab import LABORATORY_CODES
+
     ################################
     # Initialise preprocessed dataset
     ################################
 
-    df_preprocessed = prepare_cohort(read_table(PARQUET_M_COHORT, "Cohort"))
+    df_preprocessed = prepare_cohort(
+        read_table(PARQUET_M_COHORT, "Cohort")
+    )
+
+    # Remove the previous isolated creatinine predictor.
+    # This will be replaced by the laboratory feature dataset.
+    df_preprocessed = df_preprocessed.drop(
+        columns=["preop_creatinine"],
+        errors="ignore"
+    )
 
     original_keys = df_preprocessed[ID_COLUMNS].copy()
 
-    print("\nInitial preprocessed DataFrame:")
-    print(df_preprocessed.head().to_string(index=False))
-
-    print(f"\nDataFrame shape: {df_preprocessed.shape}")
-
-    original_keys = df[ID_COLUMNS].copy()
     domains = {
         "demographics": COHORT_PREDICTORS[:6],
-        "surgery": COHORT_PREDICTORS[6:],
-        "laboratory": ["preop_creatinine"],
+        "surgery": COHORT_PREDICTORS[6:]
     }
 
-    print("\nConsolidating predictors:")
-    raw = read_table(PARQUET_M_SURGERY, "Surgery")
-    surgery_features = [col for col in raw.columns if col.startswith("surgery_")]
+    print("\nInitial preprocessed DataFrame:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
+
+    ################################
+    # Consolidate surgical features
+    ################################
+
+    raw = read_table(
+        PARQUET_M_SURGERY,
+        "Surgery"
+    )
+
+    surgery_features = [
+        col for col in raw.columns
+        if col.startswith("surgery_")
+    ]
+
     if not surgery_features:
-        raise ValueError("Surgery: no one-hot surgery_ predictors found")
-    surgery = validate_source(raw, df, "Surgery", ID_COLUMNS, surgery_features)
-    check_binary(surgery, surgery_features, "Surgery")
-    if surgery[surgery_features].fillna(0).sum(axis=1).gt(1).any():
-        raise ValueError("Surgery: multiple active surgical categories")
-    df = merge_features(df, surgery, "Surgery", ID_COLUMNS)
+        raise ValueError(
+            "Surgery: no one-hot surgery_ predictors found"
+        )
+
+    df_surgery_features = validate_source(
+        raw,
+        df_preprocessed,
+        "Surgery",
+        ID_COLUMNS,
+        surgery_features
+    )
+
+    check_binary(
+        df_surgery_features,
+        surgery_features,
+        "Surgery"
+    )
+
+    if (
+        df_surgery_features[surgery_features]
+        .fillna(0)
+        .sum(axis=1)
+        .gt(1)
+        .any()
+    ):
+        raise ValueError(
+            "Surgery: multiple active surgical categories"
+        )
+
+    df_preprocessed = merge_features(
+        df_preprocessed,
+        df_surgery_features,
+        "Surgery",
+        ID_COLUMNS
+    )
+
     domains["surgery"] += surgery_features
 
-    wave = read_table(CSV_M_WAVEFORM_FEATURES, "Waveforms V6")
-    wave = validate_source(wave, df, "Waveforms V6", ["LOG_ID"], WAVEFORM_FEATURES)
-    numeric_clean(wave, WAVEFORM_FEATURES, "Waveforms V6")
-    df = merge_features(df, wave, "Waveforms V6", ["LOG_ID"])
-    domains["waveform"] = WAVEFORM_FEATURES
+    print("\nAfter merging surgical features:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
 
-    print("\nReviewing deferred predictor exports:")
-    # Existing unfiltered diagnoses/medication records are not a safe
-    # source of predictors until their observation times have been audited.
     ################################
     # Consolidate comorbidities
     ################################
 
-    comorb = validate_source(
-        read_table(PARQUET_M_COMORBIDITIES, "Comorbidities"),
-        df,
+    comorbidity_features = [
+        definition["name"]
+        for definition in load_comorbidity_definitions()[
+            "comorbidities"
+        ]
+    ]
+
+    df_comorbidity_features = validate_source(
+        read_table(
+            PARQUET_M_COMORBIDITIES,
+            "Comorbidities"
+        ),
+        df_preprocessed,
         "Comorbidities",
         ID_COLUMNS,
-        COMORBIDITY_FEATURES
+        comorbidity_features
     )
 
-    check_binary(comorb, COMORBIDITY_FEATURES, "Comorbidities")
+    check_binary(
+        df_comorbidity_features,
+        comorbidity_features,
+        "Comorbidities"
+    )
 
-    df = merge_features(
-        df,
-        comorb,
+    df_preprocessed = merge_features(
+        df_preprocessed,
+        df_comorbidity_features,
         "Comorbidities",
         ID_COLUMNS
     )
 
-    domains["comorbidities"] = COMORBIDITY_FEATURES
+    domains["comorbidities"] = comorbidity_features
+
+    print("\nAfter merging comorbidity features:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
 
     ################################
     # Consolidate medications
     ################################
 
-    meds = validate_source(
-        read_table(PARQUET_M_MEDICATIONS_FEATURES, "Medications"),
-        df,
+    medication_features = [
+        definition["name"]
+        for definition in load_medication_definitions()
+    ]
+
+    df_medication_features = validate_source(
+        read_table(
+            PARQUET_M_MEDICATIONS_FEATURES,
+            "Medications"
+        ),
+        df_preprocessed,
         "Medications",
         ID_COLUMNS,
-        MEDICATION_FEATURES
+        medication_features
     )
 
-    check_binary(meds, MEDICATION_FEATURES, "Medications")
+    check_binary(
+        df_medication_features,
+        medication_features,
+        "Medications"
+    )
 
-    df = merge_features(
-        df,
-        meds,
+    df_preprocessed = merge_features(
+        df_preprocessed,
+        df_medication_features,
         "Medications",
         ID_COLUMNS
     )
 
-    domains["medications"] = MEDICATION_FEATURES
+    domains["medications"] = medication_features
 
-    audit_optional_export(PARQUET_M_LAB_COUNTS, df, "Laboratory counts")
-    print("  Laboratory counts excluded; laboratory value extraction pending")
-    print("  Additional numerical haemodynamics deferred")
+    print("\nAfter merging medication features:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
 
-    predictor_columns = [col for cols in domains.values() for col in cols]
-    if len(predictor_columns) != len(set(predictor_columns)):
-        raise ValueError("Duplicate predictor names across domains")
-    df = df[ID_COLUMNS + predictor_columns + OUTCOME_COLUMNS]
-    if not df[ID_COLUMNS].reset_index(drop=True).equals(original_keys):
-        raise ValueError("Final cohort identifiers or their order changed")
-    if len(df) != EXPECTED_SURGERIES or df["MRN"].nunique() != EXPECTED_PATIENTS:
-        raise ValueError("Final cohort size mismatch")
-    check_binary(df, OUTCOME_COLUMNS, "Consolidated dataset", allow_missing=False)
+    ################################
+    # Consolidate laboratory features
+    ################################
 
-    missingness = feature_missingness(df, domains)
-    # Flag candidate features pending temporal validation
-
-    missingness_path = Path(CACHE_PATH) / "mover_preprocessed_missingness.csv"
-
-    # Stage all exports before publishing them; source exports are untouched.
-    outputs = [
-        (df, Path(PARQUET_M_PREPROCESSED), "parquet"),
-        (df, Path(CSV_M_PREPROCESSED), "csv"),
-        (missingness, missingness_path, "csv"),
+    lab_features = [
+        f"{phase}_{feature}"
+        for feature in LABORATORY_CODES
+        for phase in ["preop", "intraop", "postop"]
     ]
+
+    df_lab_features = validate_source(
+        read_table(
+            PARQUET_M_LAB_FEATURES,
+            "Laboratory"
+        ),
+        df_preprocessed,
+        "Laboratory",
+        ID_COLUMNS,
+        lab_features
+    )
+
+    numeric_clean(
+        df_lab_features,
+        lab_features,
+        "Laboratory"
+    )
+
+    df_preprocessed = merge_features(
+        df_preprocessed,
+        df_lab_features,
+        "Laboratory",
+        ID_COLUMNS
+    )
+
+    domains["laboratory"] = lab_features
+
+    print("\nAfter merging laboratory features:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
+
+    ################################
+    # Consolidate waveform features
+    ################################
+
+    df_waveform_features = validate_source(
+        read_table(
+            CSV_M_WAVEFORM_FEATURES,
+            "Waveforms V6"
+        ),
+        df_preprocessed,
+        "Waveforms V6",
+        ["LOG_ID"],
+        WAVEFORM_FEATURES
+    )
+
+    numeric_clean(
+        df_waveform_features,
+        WAVEFORM_FEATURES,
+        "Waveforms V6"
+    )
+
+    df_preprocessed = merge_features(
+        df_preprocessed,
+        df_waveform_features,
+        "Waveforms V6",
+        ["LOG_ID"]
+    )
+
+    domains["waveform"] = WAVEFORM_FEATURES
+
+    print("\nAfter merging waveform features:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
+
+    ################################
+    # Numerical haemodynamic features
+    ################################
+
+    # To be implemented later.
+
+    ################################
+    # Arrange final dataset columns
+    ################################
+
+    predictor_columns = [
+        col
+        for columns in domains.values()
+        for col in columns
+    ]
+
+    if len(predictor_columns) != len(set(predictor_columns)):
+        raise ValueError(
+            "Duplicate predictor names across domains"
+        )
+
+    df_preprocessed = df_preprocessed[
+        ID_COLUMNS
+        + predictor_columns
+        + OUTCOME_COLUMNS
+    ]
+
+    ################################
+    # Final dataset validation
+    ################################
+
+    if not (
+        df_preprocessed[ID_COLUMNS]
+        .reset_index(drop=True)
+        .equals(original_keys)
+    ):
+        raise ValueError(
+            "Final cohort identifiers or their order changed"
+        )
+
+    if (
+        len(df_preprocessed) != EXPECTED_SURGERIES
+        or df_preprocessed["MRN"].nunique() != EXPECTED_PATIENTS
+    ):
+        raise ValueError("Final cohort size mismatch")
+
+    check_binary(
+        df_preprocessed,
+        OUTCOME_COLUMNS,
+        "Consolidated dataset",
+        allow_missing=False
+    )
+
+    ################################
+    # Predictor missingness
+    ################################
+
+    missingness = feature_missingness(
+        df_preprocessed,
+        domains
+    )
+
+    missingness_path = (
+        Path(CACHE_PATH)
+        / "mover_preprocessed_missingness.csv"
+    )
+
+    ################################
+    # Export consolidated dataset
+    ################################
+
+    outputs = [
+        (
+            df_preprocessed,
+            Path(PARQUET_M_PREPROCESSED),
+            "parquet"
+        ),
+        (
+            df_preprocessed,
+            Path(CSV_M_PREPROCESSED),
+            "csv"
+        ),
+        (
+            missingness,
+            missingness_path,
+            "csv"
+        )
+    ]
+
     staged = []
+
     try:
+
         for table, path, fmt in outputs:
-            path.parent.mkdir(parents=True, exist_ok=True)
+
+            path.parent.mkdir(
+                parents=True,
+                exist_ok=True
+            )
+
             temp = path.with_name(path.name + ".tmp")
+
             staged.append((temp, path))
+
             if fmt == "parquet":
                 table.to_parquet(temp, index=False)
             else:
                 table.to_csv(temp, index=False)
+
         for temp, path in staged:
             temp.replace(path)
+
     finally:
+
         for temp, _ in staged:
             temp.unlink(missing_ok=True)
 
+    ################################
+    # Final summary
+    ################################
+
     print("\nConsolidated MOVER dataset:")
-    print(f"  Patients: {df['MRN'].nunique():,}")
-    print(f"  Surgeries: {len(df):,}")
-    print(f"  Predictors: {len(predictor_columns):,}")
-    print(f"  Columns: {df.shape[1]:,}")
+    print(df_preprocessed.head().to_string(index=False))
+
+    print(
+        f"\nPatients: "
+        f"{df_preprocessed['MRN'].nunique():,}"
+    )
+
+    print(
+        f"Surgeries: "
+        f"{df_preprocessed['LOG_ID'].nunique():,}"
+    )
+
+    print(f"Predictors: {len(predictor_columns):,}")
+    print(f"Columns: {df_preprocessed.shape[1]:,}")
+
     print("\nOutcome counts (surgery level):")
-    print(df[OUTCOME_COLUMNS].sum().to_string())
+    print(
+        df_preprocessed[OUTCOME_COLUMNS]
+        .sum()
+        .to_string()
+    )
+
     print("\nPredictor missingness (%):")
     print(missingness.to_string(index=False))
+
     for _, path, _ in outputs:
         print(f"\nExported: {path}")
-    return df
+
+    return df_preprocessed
 
 
 if __name__ == "__main__":
-    consolidate_mover_features()
+    df_preprocessed = consolidate_mover_features()

@@ -400,7 +400,7 @@ def extract_lab_features(
         # Append feature columns
         for phase in WINDOWS:
 
-            feature_name = f"{phase}_{feature}_last"
+            feature_name = f"{phase}_{feature}"
 
             df_lab_features[feature_name] = feature_values[phase]
 
