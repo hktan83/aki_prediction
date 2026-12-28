@@ -11504,8 +11504,3692 @@ def validate_invp1_v6_random(sample_size=20, random_seed=42):
 
     return results
 
+
+
+def inspect_ecg_waveforms(channel="GE_ECG", sample_size=20, random_seed=42):
+    """Inspect ECG channel metadata, fragment timing and waveform continuity."""
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from tqdm import tqdm
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    if channel not in ["GE_ECG", "ECG1"]:
+        raise ValueError(f"Unsupported ECG channel: {channel}")
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / f"{channel}_initial_inspection"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df = df.loc[df["LOG_ID"].notna()].copy()
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+
+    ################################
+    # Select PPG candidate LOG_IDs
+    ################################
+
+    AVAILABILITY_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ECG_channel_availability"
+    )
+
+    df_registry = pd.read_csv(
+        AVAILABILITY_DIR / "ECG_channel_availability.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    SAMPLE_GROUPS = {
+        "ECG1_only": sample_size // 4,
+        "GE_ECG_only": sample_size // 4,
+        "Both_available": sample_size - 2 * (sample_size // 4)
+    }
+
+    log_ids = []
+
+    for status, n in SAMPLE_GROUPS.items():
+
+        candidates = df_registry.loc[
+            df_registry["ECG_availability_status"].eq(status),
+            "LOG_ID"
+        ].drop_duplicates().sort_values()
+
+        selected = candidates.sample(
+            n=min(n, len(candidates)),
+            random_state=random_seed
+        ).tolist()
+
+        log_ids.extend(selected)
+
+        print(f"{status}: {len(selected)} selected")
+
+    print(f"\nTarget PPG channel: {channel}")
+    print(f"Selected LOG_IDs: {len(log_ids)}")
+
+
+    pd.DataFrame({"LOG_ID": log_ids}).to_csv(OUTPUT_DIR / "PPG_cohort.csv", index=False)
+    inventory, metadata, timing, archives, errors = [], [], [], [], []
+    plot_count = 0
+
+    def plot_fragments(rows, log_id, filename):
+        fig, axes = plt.subplots(2, 1, figsize=(18, 7), sharey=True)
+        sequential_start = rows[0].timestamp
+        for i, row in enumerate(rows):
+            raw = np.asarray(row.raw_values, dtype=float)
+            fs = row.sample_rate_hz
+            elapsed = np.arange(len(raw)) / fs / 86400
+            original_x = mdates.date2num(row.timestamp.to_pydatetime()) + elapsed
+            sequential_x = mdates.date2num(sequential_start.to_pydatetime()) + elapsed
+            color = plt.cm.tab10(i % 10)
+
+            axes[0].plot(original_x, raw, color=color, lw=0.9, label=f"Fragment {i + 1}")
+            axes[1].plot(sequential_x, raw, color=color, lw=0.9, label=f"Fragment {i + 1}")
+
+            for ax, x in zip(axes, [original_x, sequential_x]):
+                ax.axvline(x[0], color=color, linestyle=":", alpha=0.5)
+
+            sequential_start += pd.Timedelta(seconds=len(raw) / fs)
+
+        axes[0].set_title("A. Original timestamp-based placement")
+        axes[1].set_title("B. Sequential samples in decoder-returned order")
+
+        for ax in axes:
+            ax.set_ylabel("Digital samples")
+            ax.set_xlabel("MOVER local recording time")
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S", tz=LOCAL_TZ))
+            ax.grid(alpha=0.2)
+            ax.legend(loc="upper right", ncol=min(len(rows), 7), fontsize=8)
+
+        fig.suptitle(f"{channel} fragment continuity | {log_id}\n{filename}")
+        fig.tight_layout()
+        fig.savefig(OUTPUT_DIR / f"{log_id}_{channel}_continuity.png", dpi=180)
+        plt.close(fig)
+
+    for log_id in tqdm(log_ids, desc=f"{channel} initial inspection", unit="procedure"):
+        try:
+            files = df.loc[df["LOG_ID"].eq(log_id)]
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            bounds = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = bounds["IN_OR_UTC"], bounds["OUT_OR_UTC"]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+            segments, available_channels = [], set()
+
+            # Decode original waveform fragments
+            for file in files.itertuples(index=False):
+                try:
+                    decoded = decode_waveform_file(file.filepath)
+                except Exception as exc:
+                    errors.append({"LOG_ID": log_id, "filename": file.filename, "error": str(exc)})
+                    continue
+
+                for seg in decoded:
+                    fs = float(seg["sample_rate_hz"])
+                    raw = np.asarray(seg["raw_values"])
+                    start = pd.Timestamp(seg["timestamp_utc"])
+
+                    if not np.isfinite(fs) or fs <= 0 or len(raw) == 0:
+                        continue
+
+                    duration = len(raw) / fs
+                    end = start + pd.Timedelta(seconds=duration)
+
+                    if end <= in_or or start >= out_or:
+                        continue
+
+                    available_channels.add(seg["channel"])
+
+                    if seg["channel"] != channel:
+                        continue
+
+                    segments.append({
+                        **seg, "filename": file.filename,
+                        "timestamp": start, "end": end,
+                        "duration_sec": duration
+                    })
+
+            inventory.extend({"LOG_ID": log_id, "channel": c} for c in sorted(available_channels, key=str))
+            if not segments:
+                continue
+
+            ecg = pd.DataFrame(segments)
+
+            # Sampling and calibration metadata
+            for keys, group in ecg.groupby(
+                ["sample_rate_hz", "gain_original", "offset"], dropna=False
+            ):
+                fs, gain, offset = keys
+                metadata.append({
+                    "LOG_ID": log_id, "channel": channel,
+                    "sampling_rate": fs, "gain_original": gain, "offset": offset,
+                    "fragments": len(group),
+                    "median_points": group["decoded_points"].median(),
+                    "median_fragment_sec": group["duration_sec"].median(),
+                    "point_count_mismatch": group["decoded_points"].ne(group["expected_points"]).sum()
+                })
+
+            # Inspect original decoder-returned fragment order
+            gaps, duplicates, payload_duplicates = [], [], []
+            overlaps, positive_gaps, contiguous = [], [], []
+            seam_jumps, native_changes = [], []
+            flat_fragments = extreme_samples = total_samples = 0
+            complete_fragments = 0
+            best_example, best_score = None, -1
+
+            for filename, archive in ecg.groupby("filename", sort=False):
+                archive = archive.loc[archive["timestamp"].ge(in_or) & archive["end"].le(out_or)]
+                rows = list(archive.itertuples(index=False))
+
+                if not rows:
+                    continue
+
+                complete_fragments += len(rows)
+                sample_sec = archive["duration_sec"].sum()
+                span_sec = (archive["end"].max() - archive["timestamp"].min()).total_seconds()
+
+                archives.append({
+                    "LOG_ID": log_id, "channel": channel, "filename": filename,
+                    "fragments": len(rows),
+                    "sample_duration_sec": sample_sec,
+                    "timestamp_span_sec": span_sec,
+                    "duration_difference_sec": sample_sec - span_sec
+                })
+
+                for row in rows:
+                    raw = np.asarray(row.raw_values)
+                    total_samples += len(raw)
+                    extreme_samples += np.isin(raw, [-32768, -32767, 32767]).sum()
+                    flat_fragments += int(np.min(raw) == np.max(raw))
+
+                for i in range(1, len(rows)):
+                    previous, current = rows[i - 1], rows[i]
+                    fs = current.sample_rate_hz
+
+                    if previous.sample_rate_hz != fs:
+                        continue
+
+                    gap = (current.timestamp - previous.end).total_seconds()
+                    tolerance = 0.5 / fs
+                    a = np.asarray(previous.raw_values, dtype=float)
+                    b = np.asarray(current.raw_values, dtype=float)
+
+                    gaps.append(gap * 1000)
+                    duplicates.append(current.timestamp == previous.timestamp)
+                    payload_duplicates.append(np.array_equal(a, b))
+                    overlaps.append(gap < -tolerance)
+                    positive_gaps.append(gap > tolerance)
+                    contiguous.append(abs(gap) <= tolerance)
+
+                    if min(len(a), len(b)) > 1 and np.ptp(a) > 0 and np.ptp(b) > 0:
+                        seam_jumps.append(abs(b[0] - a[-1]))
+                        native_changes.append(np.median(np.r_[np.abs(np.diff(a)), np.abs(np.diff(b))]))
+
+                        score = 2 if current.timestamp == previous.timestamp else int(abs(gap) > tolerance)
+                        if score > best_score:
+                            best_example = (filename, rows[max(0, i - 3):i + 4])
+                            best_score = score
+
+            timing.append({
+                "LOG_ID": log_id, "channel": channel,
+                "fragments": len(ecg),
+                "complete_fragments": complete_fragments,
+                "fragment_pairs": len(gaps),
+                "nominal_recorded_sec": ecg["duration_sec"].sum(),
+                "median_gap_ms": np.median(gaps) if gaps else np.nan,
+                "p5_gap_ms": np.percentile(gaps, 5) if gaps else np.nan,
+                "p95_gap_ms": np.percentile(gaps, 95) if gaps else np.nan,
+                "duplicate_timestamp_pct": 100 * np.mean(duplicates) if gaps else np.nan,
+                "duplicate_payload_pct": 100 * np.mean(payload_duplicates) if gaps else np.nan,
+                "overlap_pct": 100 * np.mean(overlaps) if gaps else np.nan,
+                "positive_gap_pct": 100 * np.mean(positive_gaps) if gaps else np.nan,
+                "contiguous_pct": 100 * np.mean(contiguous) if gaps else np.nan,
+                "median_seam_jump": np.median(seam_jumps) if seam_jumps else np.nan,
+                "median_native_change": np.median(native_changes) if native_changes else np.nan,
+                "flat_fragments": flat_fragments,
+                "flat_fragment_pct": 100 * flat_fragments / complete_fragments if complete_fragments else np.nan,
+                "extreme_digital_pct": 100 * extreme_samples / total_samples if total_samples else np.nan
+            })
+
+            if best_example is not None and plot_count < 3:
+                filename, rows = best_example
+                plot_fragments(rows, log_id, filename)
+                plot_count += 1
+
+        except Exception as exc:
+            errors.append({"LOG_ID": log_id, "filename": None, "error": str(exc)})
+            tqdm.write(f"ERROR {log_id}: {exc}")
+
+    df_inventory = pd.DataFrame(inventory, columns=["LOG_ID", "channel"])
+    df_metadata = pd.DataFrame(metadata)
+    df_timing = pd.DataFrame(timing)
+    df_archives = pd.DataFrame(archives)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "filename", "error"])
+
+    print("\nWaveform channel inventory:")
+    print(df_inventory.groupby("channel")["LOG_ID"].nunique().sort_values(ascending=False).to_string())
+
+    if not df_metadata.empty:
+        print("\nECG sampling and calibration metadata:")
+        print(df_metadata.groupby(
+            ["channel", "sampling_rate", "gain_original", "offset"], dropna=False
+        ).agg(
+            LOG_IDs=("LOG_ID", "nunique"),
+            fragments=("fragments", "sum"),
+            median_points=("median_points", "median"),
+            median_fragment_sec=("median_fragment_sec", "median"),
+            point_count_mismatch=("point_count_mismatch", "sum")
+        ).round(3).to_string())
+
+    if not df_timing.empty:
+        print("\nIndividual ECG fragment timing:")
+        print(df_timing.round(3).to_string(index=False))
+        print("\nECG channel timing summary:")
+        print(df_timing.drop(columns="LOG_ID").groupby("channel").median(numeric_only=True).round(3).T)
+
+    if not df_archives.empty:
+        print("\nECG archive duration comparison:")
+        print(df_archives.groupby("channel").agg(
+            archives=("filename", "size"),
+            sample_duration_sec=("sample_duration_sec", "sum"),
+            timestamp_span_sec=("timestamp_span_sec", "sum"),
+            median_duration_difference_sec=("duration_difference_sec", "median")
+        ).round(3).to_string())
+
+    for name, result in [
+        ("PPG_channel_inventory", df_inventory),
+        ("PPG_metadata", df_metadata),
+        ("PPG_fragment_timing", df_timing),
+        ("PPG_archive_duration", df_archives),
+        ("PPG_errors", df_errors)
+    ]:
+        result.to_csv(OUTPUT_DIR / f"{name}.csv", index=False)
+
+    available_ids = df_inventory.loc[df_inventory["channel"].eq(channel), "LOG_ID"].nunique()
+    print(f"\nSelected LOG_IDs: {len(log_ids)}")
+    print(f"LOG_IDs containing {channel}: {available_ids}")
+    print(f"Archive/procedure errors: {len(df_errors)}")
+    print(f"Output: {OUTPUT_DIR}")
+    return df_timing
+
+
+def investigate_ge_ecg_signal_quality():
+    """Inspect original GE_ECG morphology and frequency characteristics."""
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from scipy.signal import periodogram
+    from tqdm import tqdm
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    LOG_IDS = {
+        "55761b77e45ad15e": "Recognisable_ECG",
+        "40eaa8a6fc2033b2": "Moderate_fluctuation",
+        "51277bef8f7804f0": "High_fluctuation",
+        "fdc1f5df4be97b05": "High_fluctuation",
+        "1ec3d5c5c0f24f92": "Very_high_fluctuation",
+        "debe08e49d53756d": "Flatline"
+    }
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "GE_ECG_signal_quality"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+    FS = 180.0
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+    results, errors = [], []
+
+    for log_id, group in tqdm(LOG_IDS.items(), desc="GE_ECG signal investigation"):
+        try:
+            files = df.loc[df["LOG_ID"].eq(log_id)]
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            bounds = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = bounds["IN_OR_UTC"], bounds["OUT_OR_UTC"]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+            timestamps, samples = [], []
+
+            # 1. Load complete original intraoperative fragments
+            for file in files.itertuples(index=False):
+                try:
+                    decoded = decode_waveform_file(file.filepath)
+                except Exception as exc:
+                    errors.append({"LOG_ID": log_id, "filename": file.filename, "error": str(exc)})
+                    continue
+
+                for seg in decoded:
+                    if seg["channel"] != "GE_ECG":
+                        continue
+                    raw = np.asarray(seg["raw_values"], dtype=float)
+                    fs = float(seg["sample_rate_hz"])
+                    if fs != FS or len(raw) != int(FS):
+                        continue
+                    start = pd.Timestamp(seg["timestamp_utc"])
+                    end = start + pd.Timedelta(seconds=len(raw) / fs)
+                    if start < in_or or end > out_or:
+                        continue
+                    timestamps.append(start)
+                    samples.append(raw)
+
+            if not samples:
+                raise ValueError("No complete GE_ECG fragments")
+
+            X = np.stack(samples)
+            timestamps = pd.DatetimeIndex(timestamps)
+            t = mdates.date2num(timestamps.to_pydatetime())
+            raw_min, raw_max = X.min(axis=1), X.max(axis=1)
+            amplitude = raw_max - raw_min
+            native_change = np.median(np.abs(np.diff(X, axis=1)), axis=1)
+            flat = amplitude == 0
+
+            # 2. Frequency analysis independently within each fragment
+            frequencies, power = periodogram(
+                X, fs=FS, axis=1,
+                detrend="constant", scaling="spectrum"
+            )
+            total_power = power.sum(axis=1)
+            valid = total_power > 0
+            dominant_frequency = np.full(len(X), np.nan)
+            dominant_frequency[valid] = frequencies[np.argmax(power[valid], axis=1)]
+            power_70_90 = np.full(len(X), np.nan)
+            power_70_90[valid] = 100 * power[valid][:, frequencies >= 70].sum(axis=1) / total_power[valid]
+            power_90 = np.full(len(X), np.nan)
+            power_90[valid] = 100 * power[valid, -1] / total_power[valid]
+
+            # 3. Investigate alternating samples
+            odd_even_diff = np.abs(X[:, ::2].mean(axis=1) - X[:, 1::2].mean(axis=1))
+            centred = X - X.mean(axis=1, keepdims=True)
+            a, b = centred[:, :-1], centred[:, 1:]
+            denominator = np.sqrt((a ** 2).sum(axis=1) * (b ** 2).sum(axis=1))
+            lag1 = np.divide(
+                (a * b).sum(axis=1), denominator,
+                out=np.full(len(X), np.nan), where=denominator > 0
+            )
+
+            def median_valid(values):
+                values = np.asarray(values)
+                values = values[np.isfinite(values)]
+                return np.median(values) if len(values) else np.nan
+
+            results.append({
+                "LOG_ID": log_id, "group": group,
+                "fragments": len(X),
+                "flat_fragment_pct": 100 * flat.mean(),
+                "raw_min": X.min(), "raw_max": X.max(),
+                "median_amplitude": np.median(amplitude),
+                "median_native_change": np.median(native_change),
+                "median_dominant_frequency_hz": median_valid(dominant_frequency),
+                "median_power_70_90_pct": median_valid(power_70_90),
+                "median_power_90_pct": median_valid(power_90),
+                "median_odd_even_difference": np.median(odd_even_diff),
+                "median_lag1_correlation": median_valid(lag1)
+            })
+
+            # 4. Select a representative fragment near median native change
+            distance = np.abs(native_change - np.median(native_change))
+            candidates = np.flatnonzero(distance == distance.min())
+            idx = candidates[len(candidates) // 2]
+            representative = X[idx]
+            start = timestamps[idx]
+            zoom_start = start - pd.Timedelta(seconds=4)
+            zoom_end = start + pd.Timedelta(seconds=6)
+
+            fig, axes = plt.subplots(4, 1, figsize=(18, 12))
+            x_start = mdates.date2num(in_or.to_pydatetime())
+            x_end = mdates.date2num(out_or.to_pydatetime())
+
+            # Panel A: Entire surgery waveform envelope
+            axes[0].vlines(t, raw_min, raw_max, color="tab:blue", lw=0.4)
+            axes[0].set_xlim(x_start, x_end)
+            ymin, ymax = X.min(), X.max()
+            margin = max(1.0, 0.05 * (ymax - ymin))
+            axes[0].set_ylim(ymin - margin, ymax + margin)
+            axes[0].set_title(f"Entire surgery waveform envelope | Range: {ymin:.0f} to {ymax:.0f}")
+            axes[0].set_ylabel("Digital samples")
+            axes[0].xaxis.set_major_formatter(mdates.DateFormatter("%d %b\n%H:%M", tz=LOCAL_TZ))
+
+            # Panel B: Original timestamp-based 10-second waveform
+            window = np.flatnonzero(
+                (timestamps + pd.Timedelta(seconds=1) > zoom_start)
+                & (timestamps < zoom_end)
+            )
+            elapsed = np.arange(int(FS)) / FS / 86400
+            for j in window:
+                axes[1].plot(t[j] + elapsed, X[j], color="tab:blue", lw=0.8)
+
+            axes[1].set_xlim(
+                mdates.date2num(zoom_start.to_pydatetime()),
+                mdates.date2num(zoom_end.to_pydatetime())
+            )
+            axes[1].set_title("Original ECG fragments | 10-second window")
+            axes[1].set_ylabel("Digital samples")
+            axes[1].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S", tz=LOCAL_TZ))
+
+            # Panel C: Individual samples within one fragment
+            sample_time = np.arange(len(representative)) / FS
+            axes[2].plot(sample_time, representative, color="grey", lw=0.8)
+            axes[2].scatter(sample_time[::2], representative[::2], s=10, color="tab:blue", label="Odd samples")
+            axes[2].scatter(sample_time[1::2], representative[1::2], s=10, color="tab:red", label="Even samples")
+            axes[2].set_title("Individual digital samples | 1-second fragment")
+            axes[2].set_xlabel("Elapsed fragment time (s)")
+            axes[2].set_ylabel("Digital samples")
+            axes[2].legend()
+
+            # Panel D: Frequency spectrum without joining fragments
+            if valid[idx]:
+                axes[3].plot(frequencies, 100 * power[idx] / total_power[idx],
+                             color="tab:blue", label="Representative fragment")
+            if valid.any():
+                normalised_power = power[valid] / total_power[valid, None]
+                axes[3].plot(frequencies, 100 * np.mean(normalised_power, axis=0),
+                             color="tab:orange", label="Mean spectrum across non-flat fragments")
+                axes[3].legend()
+
+            axes[3].axvline(60, color="grey", linestyle="--", alpha=0.7)
+            axes[3].axvline(90, color="red", linestyle="--", alpha=0.7)
+            axes[3].set_xlim(0, 92)
+            axes[3].set_title("Frequency spectrum | 60 Hz and 90 Hz reference lines")
+            axes[3].set_xlabel("Frequency (Hz)")
+            axes[3].set_ylabel("Spectral power (%)")
+
+            for ax in axes:
+                ax.grid(alpha=0.2)
+            axes[0].set_xlabel("Actual surgical time")
+            axes[1].set_xlabel("Actual surgical time")
+            fig.suptitle(f"GE_ECG signal investigation | {log_id}\n{group}")
+            fig.tight_layout()
+            path = OUTPUT_DIR / f"{group}_{log_id}.png"
+            fig.savefig(path, dpi=180)
+            plt.close(fig)
+            tqdm.write(f"Exported: {path}")
+
+        except Exception as exc:
+            errors.append({"LOG_ID": log_id, "filename": None, "error": str(exc)})
+            tqdm.write(f"ERROR {log_id}: {exc}")
+
+    summary = pd.DataFrame(results)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "filename", "error"])
+    print("\nGE_ECG signal quality summary:")
+    print(summary.round(3).to_string(index=False))
+    print(f"\nErrors: {len(df_errors)}")
+    summary.to_csv(OUTPUT_DIR / "GE_ECG_signal_quality_summary.csv", index=False)
+    df_errors.to_csv(OUTPUT_DIR / "GE_ECG_errors.csv", index=False)
+    print(f"Output: {OUTPUT_DIR}")
+    return summary
+
+
+
+
+
+def inspect_ecg_channel_availability():
+    """Screen ECG1 and GE_ECG availability before SQA."""
+    import gzip
+    import re
+    import os
+    from pathlib import Path
+    from collections import Counter
+    import numpy as np
+    import pandas as pd
+    from tqdm import tqdm
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    CHANNELS = ("ECG1", "GE_ECG")
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "ECG_channel_availability"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_CSV = OUTPUT_DIR / "ECG_channel_availability.csv"
+    CHANNEL_PATTERNS = {
+        ch: re.compile(rb"""<mg\b[^>]*\bname\s*=\s*["']""" + ch.encode() + rb"""["']""")
+        for ch in CHANNELS
+    }
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df = df.loc[df["LOG_ID"].notna()].copy()
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+    grouped = df.groupby("LOG_ID", sort=False)
+    log_ids = sorted(grouped.groups)
+
+    # Resume previously completed procedures
+    records = {}
+    if OUTPUT_CSV.exists():
+        previous = pd.read_csv(OUTPUT_CSV, dtype={"LOG_ID": str})
+
+        if previous["LOG_ID"].duplicated().any():
+            raise ValueError("Duplicate LOG_IDs in checkpoint")
+
+        records = {row["LOG_ID"]: row for row in previous.to_dict("records")}
+
+    pending = [log_id for log_id in log_ids if log_id not in records]
+    print(f"\nTotal LOG_IDs: {len(log_ids):,}")
+    print(f"Previously completed: {len(records):,}")
+    print(f"Pending: {len(pending):,}")
+    print(f"Target channels: {', '.join(CHANNELS)}")
+
+    def inspect_archive(filepath, required_channels):
+        """Decode only archives containing an unresolved ECG channel."""
+        filepath = str(filepath)
+
+        if filepath.endswith(".gz"):
+            with gzip.open(filepath, "rb") as file:
+                content = file.read()
+        else:
+            with open(filepath, "rb") as file:
+                content = file.read()
+
+        matched = {
+            ch for ch in required_channels
+            if CHANNEL_PATTERNS[ch].search(content) is not None
+        }
+        del content
+
+        found = {ch: False for ch in required_channels}
+        intervals = {ch: [] for ch in required_channels}
+        if not matched:
+            return found, intervals
+
+        # Reuse the validated waveform decoder
+        for seg in decode_waveform_file(filepath):
+            channel = seg["channel"]
+
+            if channel not in matched:
+                continue
+
+            found[channel] = True
+            fs = float(seg["sample_rate_hz"])
+            n_samples = len(seg["raw_values"])
+
+            if not np.isfinite(fs) or fs <= 0 or n_samples == 0:
+                continue
+
+            start = pd.Timestamp(seg["timestamp_utc"])
+            end = start + pd.Timedelta(seconds=n_samples / fs)
+            intervals[channel].append((start, end))
+
+        return found, intervals
+
+    def save_checkpoint():
+        temporary = OUTPUT_CSV.with_suffix(".tmp.csv")
+        pd.DataFrame(records.values()).to_csv(temporary, index=False)
+        os.replace(temporary, OUTPUT_CSV)
+
+    progress = tqdm(pending, desc="ECG channel availability", unit="procedure")
+
+    try:
+        for i, log_id in enumerate(progress, start=1):
+            record = {
+                "LOG_ID": log_id,
+                "ECG1_archive_available": False,
+                "GE_ECG_archive_available": False,
+                "ECG1_intraop_available": None,
+                "GE_ECG_intraop_available": None,
+                "ECG_availability_status": "Not_assessed",
+                "archives_screened": 0,
+                "archive_errors": 0,
+                "error": None
+            }
+            errors = []
+
+            try:
+                files = grouped.get_group(log_id)
+                in_values = files["IN_OR_DTTM"].dropna().unique()
+                out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+                if len(in_values) != 1 or len(out_values) != 1:
+                    raise ValueError("Inconsistent surgical timestamps")
+
+                bounds = standardise_surgical_timestamps(in_values[0], out_values[0])
+                in_or, out_or = bounds["IN_OR_UTC"], bounds["OUT_OR_UTC"]
+
+                files = files.drop_duplicates("filepath").copy()
+                files["CB_priority"] = files["filename"].str.contains("CB-", regex=False, na=False)
+                files = files.sort_values(["CB_priority", "waveform_start"], ascending=[False, True])
+
+                # Screen both channels independently
+                for row in files.itertuples(index=False):
+                    required = [
+                        ch for ch in CHANNELS
+                        if record[f"{ch}_intraop_available"] is not True
+                    ]
+
+                    # Stop only when both channels have been confirmed
+                    if not required:
+                        break
+
+                    record["archives_screened"] += 1
+
+                    try:
+                        found, intervals = inspect_archive(row.filepath, required)
+                    except Exception as exc:
+                        errors.append(f"{row.filename}: {type(exc).__name__}: {exc}")
+                        continue
+
+                    for ch in required:
+                        if found[ch]:
+                            record[f"{ch}_archive_available"] = True
+
+                        if any(start < out_or and end > in_or for start, end in intervals[ch]):
+                            record[f"{ch}_intraop_available"] = True
+
+                # Unconfirmed channels remain unknown if archive errors exist
+                if not errors:
+                    for ch in CHANNELS:
+                        if record[f"{ch}_intraop_available"] is None:
+                            record[f"{ch}_intraop_available"] = False
+
+                ecg1 = record["ECG1_intraop_available"]
+                ge_ecg = record["GE_ECG_intraop_available"]
+
+                if ecg1 is True and ge_ecg is True:
+                    status = "Both_available"
+                elif ecg1 is True and ge_ecg is False:
+                    status = "ECG1_only"
+                elif ecg1 is False and ge_ecg is True:
+                    status = "GE_ECG_only"
+                elif ecg1 is False and ge_ecg is False:
+                    status = "Neither_available"
+                else:
+                    status = "Incomplete_screening"
+
+                record["ECG_availability_status"] = status
+
+            except Exception as exc:
+                errors.append(f"{type(exc).__name__}: {exc}")
+                record["ECG_availability_status"] = "Processing_error"
+
+            record["archive_errors"] = len(errors)
+            record["error"] = " | ".join(errors) if errors else None
+            records[log_id] = record
+
+            if i % 100 == 0:
+                save_checkpoint()
+                counts = Counter(r["ECG_availability_status"] for r in records.values())
+                progress.set_postfix(
+                    completed=len(records),
+                    ECG1_only=counts["ECG1_only"],
+                    GE_ECG_only=counts["GE_ECG_only"],
+                    Both=counts["Both_available"]
+                )
+
+    finally:
+        if records:
+            save_checkpoint()
+
+    # Compile channel availability
+    results = pd.DataFrame(records.values())
+    ecg1_available = results["ECG1_intraop_available"].eq(True)
+    ge_ecg_available = results["GE_ECG_intraop_available"].eq(True)
+    both_available = ecg1_available & ge_ecg_available
+    any_available = ecg1_available | ge_ecg_available
+
+    summary = pd.DataFrame({
+        "ECG_channel": ["ECG1", "GE_ECG", "Both", "Any_ECG"],
+        "LOG_IDs": [
+            ecg1_available.sum(),
+            ge_ecg_available.sum(),
+            both_available.sum(),
+            any_available.sum()
+        ]
+    })
+    summary["Percentage"] = 100 * summary["LOG_IDs"] / len(results)
+
+    statuses = [
+        "ECG1_only", "GE_ECG_only", "Both_available",
+        "Neither_available", "Incomplete_screening", "Processing_error"
+    ]
+    combination = results["ECG_availability_status"].value_counts().reindex(statuses, fill_value=0)
+    combination = combination.rename("LOG_IDs").rename_axis("ECG_status").reset_index()
+    combination["Percentage"] = 100 * combination["LOG_IDs"] / len(results)
+
+    print("\nECG channel availability:")
+    print(summary.round(3).to_string(index=False))
+
+    print("\nECG channel combination:")
+    print(combination.round(3).to_string(index=False))
+
+    print("\nECG channel cross-tabulation:")
+    print(pd.crosstab(
+        results["ECG1_intraop_available"].map({True: "Available", False: "Unavailable"}).fillna("Unknown"),
+        results["GE_ECG_intraop_available"].map({True: "Available", False: "Unavailable"}).fillna("Unknown"),
+        rownames=["ECG1"], colnames=["GE_ECG"], margins=True
+    ).to_string())
+
+    # Export channel-specific candidate cohorts
+    results.loc[ecg1_available].to_csv(OUTPUT_DIR / "ECG1_available_LOG_IDs.csv", index=False)
+    results.loc[ge_ecg_available].to_csv(OUTPUT_DIR / "GE_ECG_available_LOG_IDs.csv", index=False)
+    results.loc[both_available].to_csv(OUTPUT_DIR / "Both_ECG_available_LOG_IDs.csv", index=False)
+    summary.to_csv(OUTPUT_DIR / "ECG_channel_summary.csv", index=False)
+    combination.to_csv(OUTPUT_DIR / "ECG_channel_combination.csv", index=False)
+
+    print(f"\nTotal LOG_IDs: {len(results):,}")
+    print(f"Archives screened: {results['archives_screened'].sum():,}")
+    print(f"Archive/processing errors: {results['archive_errors'].sum():,}")
+    print(f"Output: {OUTPUT_DIR}")
+    return results
+
+
+def correct_ecg1_fragment_timestamps_v6(df_segments):
+    """Experimental bidirectional ECG1 timestamp correction."""
+    FS = 300
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    df = df_segments.copy().reset_index(drop=True)
+    df["timestamp_before_v6"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+    shifts = np.zeros(len(df), dtype=np.int8)
+
+    stats = dict.fromkeys([
+        "candidate_runs", "corrected_runs", "unbalanced_runs",
+        "ineligible_payload", "duplicate_payload", "seam_failure",
+        "forward_corrected", "backward_corrected", "corrected_fragments"
+    ], 0)
+
+    for filename, group in df.loc[df["channel"].eq("ECG1")].groupby("filename", sort=False):
+        indices = group.index.to_numpy()
+        timestamps = group["timestamp_before_v6"].astype("int64").to_numpy()
+        rates = group["sample_rate_hz"].to_numpy(dtype=float)
+        arrays = [np.asarray(raw, dtype=float) for raw in group["raw_values"]]
+        eligible = np.array([
+            fs == FS and len(raw) == FS and np.isfinite(raw).all()
+            and np.ptp(raw) > 0 and not np.isin(raw, INVALID_VALUES).any()
+            for fs, raw in zip(rates, arrays)
+        ])
+        gaps = np.diff(timestamps)
+        anomalies = np.flatnonzero((gaps == 0) | (gaps == 2 * ONE_SEC_NS))
+        if not len(anomalies):
+            continue
+
+        runs = np.split(anomalies, np.flatnonzero(np.diff(anomalies) != 1) + 1)
+        for run in runs:
+            stats["candidate_runs"] += 1
+            start, end = run[0], run[-1] + 1
+            actual = timestamps[start:end + 1] - timestamps[start]
+            expected = np.arange(end - start + 1) * ONE_SEC_NS
+            adjustment = (expected - actual) // ONE_SEC_NS
+
+            if adjustment[-1] != 0 or np.max(np.abs(adjustment)) > 1:
+                stats["unbalanced_runs"] += 1
+                continue
+            if timestamps[start] % ONE_SEC_NS != 0 or not eligible[start:end + 1].all():
+                stats["ineligible_payload"] += 1
+                continue
+            if any(np.array_equal(arrays[i], arrays[i + 1]) for i in range(start, end)):
+                stats["duplicate_payload"] += 1
+                continue
+
+            seam_pass = True
+            for i in np.flatnonzero(adjustment != 0) + start:
+                left, middle, right = arrays[i - 1:i + 2]
+                native = np.concatenate([np.abs(np.diff(x)) for x in (left, middle, right)])
+                seam_limit = max(2.0, 3.0 * np.percentile(native, 95))
+                seam_jump = max(abs(left[-1] - middle[0]), abs(middle[-1] - right[0]))
+                if seam_jump > seam_limit:
+                    seam_pass = False
+                    break
+
+            if not seam_pass:
+                stats["seam_failure"] += 1
+                continue
+
+            shifts[indices[start:end + 1]] = adjustment
+            stats["corrected_runs"] += 1
+
+    df["timestamp_shift_sec"] = shifts
+    df["timestamp_corrected"] = shifts != 0
+    df["timestamp"] = df["timestamp_before_v6"] + pd.to_timedelta(shifts, unit="s")
+
+    stats["forward_corrected"] = int(np.sum(shifts == 1))
+    stats["backward_corrected"] = int(np.sum(shifts == -1))
+    stats["corrected_fragments"] = int(np.count_nonzero(shifts))
+    return df, stats
+
+
+
+def validate_ecg1_v6():
+    """Compare original and V6-corrected ECG1 fragment timing."""
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    FS = 300
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    LOG_IDS = [
+        "a8b3adc665611bc2", "686ec9ce92878c97", "ad6f518279a39c5a",
+        "82bff3f6e8fc7069", "5aa90749151177f1", "e3fe57ea15b1961e",
+        "2e3cbbfa81da2b0d", "b37759463818425d", "499971b13490ec82",
+        "6314eafa84fb1507", "daf0dfc19f205629", "f5e47c43607f685c",
+        "e4051d25e55ac40c", "ceff8e0bb04ce98b", "da5aeec4f2833115",
+        "c6c81baee121e0cf", "50c9495248a74e5c", "45276f828427826a",
+        "8d447311e11c053a", "44974246cfe926b5"
+    ]
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "ECG1_V6_validation"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    records, corrections, errors = [], [], []
+
+    def union_duration(intervals):
+        if not intervals:
+            return 0.0
+        intervals = sorted(intervals)
+        start, end = intervals[0]
+        total = 0
+        for left, right in intervals[1:]:
+            if left <= end:
+                end = max(end, right)
+            else:
+                total += end - start
+                start, end = left, right
+        return (total + end - start) / ONE_SEC_NS
+
+    def assess_timing(data, in_or, out_or):
+        start_ns, end_ns = pd.Timestamp(in_or).value, pd.Timestamp(out_or).value
+        surgery_sec = (end_ns - start_ns) / ONE_SEC_NS
+        pairs = contiguous = overlaps = gaps = 0
+        recorded_intervals, eligible_intervals, run_lengths = [], [], []
+
+        for filename, group in data.groupby("filename", sort=False):
+            ts = group["timestamp"].astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+            delta = np.diff(ts)
+            native = group["native_fragment"].to_numpy(dtype=bool)
+            eligible = group["eligible_fragment"].to_numpy(dtype=bool)
+
+            inside = (ts >= start_ns) & (ts + ONE_SEC_NS <= end_ns)
+            valid_pairs = inside[:-1] & inside[1:] & native[:-1] & native[1:]
+
+            pairs += int(valid_pairs.sum())
+            contiguous += int((valid_pairs & (delta == ONE_SEC_NS)).sum())
+            overlaps += int((valid_pairs & (delta < ONE_SEC_NS)).sum())
+            gaps += int((valid_pairs & (delta > ONE_SEC_NS)).sum())
+
+            for t, is_native, is_eligible in zip(ts, native, eligible):
+                left, right = max(t, start_ns), min(t + ONE_SEC_NS, end_ns)
+                if is_native and right > left:
+                    recorded_intervals.append((left, right))
+                    if is_eligible:
+                        eligible_intervals.append((left, right))
+
+            usable = inside & eligible
+            links = usable[:-1] & usable[1:] & (delta == ONE_SEC_NS)
+            run_starts = np.r_[0, np.flatnonzero(~links) + 1]
+            lengths = np.diff(np.r_[run_starts, len(group)])
+            run_lengths.extend(lengths[usable[run_starts]])
+
+        recorded_sec = union_duration(recorded_intervals)
+        eligible_sec = union_duration(eligible_intervals)
+
+        return {
+            "fragment_pairs": pairs,
+            "contiguous_pct": 100 * contiguous / pairs if pairs else np.nan,
+            "overlap_pct": 100 * overlaps / pairs if pairs else np.nan,
+            "gap_pct": 100 * gaps / pairs if pairs else np.nan,
+            "recorded_sec": recorded_sec,
+            "recorded_coverage_pct": 100 * recorded_sec / surgery_sec,
+            "eligible_sec": eligible_sec,
+            "eligible_coverage_pct": 100 * eligible_sec / surgery_sec,
+            "continuous_runs": len(run_lengths),
+            "runs_ge_10sec": int(np.sum(np.asarray(run_lengths) >= 10)),
+            "longest_run_sec": max(run_lengths, default=0)
+        }
+
+    for log_id in tqdm(LOG_IDS, desc="ECG1 V6 validation", unit="procedure"):
+        try:
+            files = df_aligned.loc[df_aligned["LOG_ID"].eq(log_id)]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = boundaries["IN_OR_UTC"], boundaries["OUT_OR_UTC"]
+
+            segments = []
+            for row in files.itertuples(index=False):
+                for seg in decode_waveform_file(row.filepath):
+                    if seg["channel"] == "ECG1":
+                        segments.append({
+                            **seg, "filename": str(row.filepath),
+                            "timestamp": seg["timestamp_utc"]
+                        })
+
+            if not segments:
+                raise ValueError("ECG1 not available")
+
+            original = pd.DataFrame(segments)
+            original["timestamp"] = pd.to_datetime(original["timestamp"], utc=True)
+
+            original["native_fragment"] = [
+                fs == FS and len(raw) == FS
+                for fs, raw in zip(original["sample_rate_hz"], original["raw_values"])
+            ]
+
+            original["eligible_fragment"] = [
+                native and np.isfinite(raw).all()
+                and np.ptp(np.asarray(raw, dtype=float)) > 0
+                and not np.isin(raw, INVALID_VALUES).any()
+                for native, raw in zip(original["native_fragment"], original["raw_values"])
+            ]
+
+            corrected, stats = correct_ecg1_fragment_timestamps_v6(original)
+
+            payload_match = len(original) == len(corrected) and all(
+                np.array_equal(a, b, equal_nan=True)
+                for a, b in zip(original["raw_values"], corrected["raw_values"])
+            )
+
+            if not payload_match:
+                raise ValueError("Waveform payload changed during timestamp correction")
+
+            corrections.append({"LOG_ID": log_id, **stats, "payload_match": payload_match})
+
+            for method, data in [
+                ("V4_timestamp_aligned", original),
+                ("V6_bidirectional_corrected", corrected)
+            ]:
+                records.append({
+                    "LOG_ID": log_id, "method": method,
+                    **assess_timing(data, in_or, out_or)
+                })
+
+        except Exception as e:
+            errors.append({"LOG_ID": log_id, "error": str(e)})
+
+    df_results = pd.DataFrame(records)
+    df_corrections = pd.DataFrame(corrections)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "error"])
+
+    if not df_results.empty:
+        print("\nECG1 V6 timestamp correction summary:")
+        print(df_corrections.set_index("LOG_ID").T.to_string())
+
+        print("\nECG1 individual reconstruction comparison:")
+        print(df_results.round(3).to_string(index=False))
+
+        summary = df_results.groupby("method").median(numeric_only=True).T
+
+        print("\nMedian ECG1 reconstruction comparison:")
+        print(summary.round(3).to_string())
+
+        summary.to_csv(OUTPUT_DIR / "ECG1_V6_summary.csv")
+
+    print(f"\nCompleted: {len(df_corrections)}/{len(LOG_IDS)}")
+    print(f"Errors: {len(df_errors)}")
+
+    if not df_errors.empty:
+        print(df_errors.to_string(index=False))
+
+    df_results.to_csv(OUTPUT_DIR / "ECG1_V6_comparison.csv", index=False)
+    df_corrections.to_csv(OUTPUT_DIR / "ECG1_V6_corrections.csv", index=False)
+    df_errors.to_csv(OUTPUT_DIR / "ECG1_V6_errors.csv", index=False)
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+    return df_results
+
+
+
+
+def assess_ecg_fragment(raw_values, sample_rate_hz, channel):
+    """Initial fragment-level ECG signal quality assessment."""
+    EXPECTED_FS = {"ECG1": 300, "GE_ECG": 180}
+    INVALID_VALUES = [-32768, -32767, 32767]
+    SATURATION_VALUES = {"ECG1": [-32768, 32767], "GE_ECG": [-2048, 2047]}
+
+    MAX_SATURATION_FRACTION = 0.05
+    MAX_NYQUIST_POWER = 0.50
+    MAX_HIGH_FREQ_POWER = 0.65
+    HIGH_FREQ_HZ = 45
+
+    raw = np.asarray(raw_values, dtype=float)
+    fs = EXPECTED_FS.get(channel)
+
+    result = {
+        "SQA_pass": False, "reason": None,
+        "amplitude_range": np.nan,
+        "saturation_pct": np.nan,
+        "nyquist_power_pct": np.nan,
+        "high_freq_power_pct": np.nan
+    }
+
+    def reject(reason):
+        return {**result, "reason": reason}
+
+    if fs is None or sample_rate_hz != fs:
+        return reject("Invalid_sampling_rate")
+    if len(raw) != fs:
+        return reject("Non_native_fragment")
+    if not np.isfinite(raw).all():
+        return reject("Nonfinite_samples")
+    if np.isin(raw, INVALID_VALUES).any():
+        return reject("Digital_sentinel")
+
+    result["amplitude_range"] = np.ptp(raw)
+    if result["amplitude_range"] == 0:
+        return reject("Flatline")
+
+    saturation = np.mean(np.isin(raw, SATURATION_VALUES[channel]))
+    result["saturation_pct"] = 100 * saturation
+    if saturation >= MAX_SATURATION_FRACTION:
+        return reject("Suspected_saturation")
+
+    signal = raw - np.mean(raw)
+    frequencies = np.fft.rfftfreq(len(signal), d=1 / fs)
+    power = np.abs(np.fft.rfft(signal)) ** 2
+
+    # Correct one-sided spectral power weighting
+    power[1:-1] *= 2
+    total_power = power.sum()
+
+    if total_power <= 0:
+        return reject("Flatline")
+
+    nyquist_power = power[-1] / total_power
+    high_freq_power = power[frequencies >= HIGH_FREQ_HZ].sum() / total_power
+
+    result["nyquist_power_pct"] = 100 * nyquist_power
+    result["high_freq_power_pct"] = 100 * high_freq_power
+
+    if nyquist_power >= MAX_NYQUIST_POWER:
+        return reject("Alternating_sample_artifact")
+    if high_freq_power >= MAX_HIGH_FREQ_POWER:
+        return reject("High_frequency_noise")
+
+    return {**result, "SQA_pass": True, "reason": "Pass"}
+
+
+
+def validate_ecg_sqa():
+    """Evaluate initial ECG fragment quality assessment."""
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    LOG_IDS = {
+        "ECG1": [
+            "a8b3adc665611bc2", "686ec9ce92878c97", "ad6f518279a39c5a",
+            "82bff3f6e8fc7069", "e3fe57ea15b1961e", "c6c81baee121e0cf"
+        ],
+        "GE_ECG": [
+            "55761b77e45ad15e", "debe08e49d53756d", "51277bef8f7804f0",
+            "fdc1f5df4be97b05", "40eaa8a6fc2033b2", "1ec3d5c5c0f24f92"
+        ]
+    }
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / "ECG_SQA_validation"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    records, errors, examples = [], [], {}
+    tasks = [(channel, log_id) for channel, ids in LOG_IDS.items() for log_id in ids]
+
+    def unique_duration(intervals):
+        if not intervals:
+            return 0.0
+        intervals = sorted(intervals)
+        start, end = intervals[0]
+        total = 0.0
+        for left, right in intervals[1:]:
+            if left <= end:
+                end = max(end, right)
+            else:
+                total += end - start
+                start, end = left, right
+        return total + end - start
+
+    for channel, log_id in tqdm(tasks, desc="ECG SQA validation", unit="procedure"):
+        try:
+            files = df_aligned.loc[df_aligned["LOG_ID"].eq(log_id)]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = boundaries["IN_OR_UTC"], boundaries["OUT_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            segments = []
+            for row in files.itertuples(index=False):
+                for seg in decode_waveform_file(row.filepath):
+                    if seg["channel"] == channel:
+                        segments.append({
+                            **seg, "filename": str(row.filepath),
+                            "timestamp": seg["timestamp_utc"]
+                        })
+
+            if not segments:
+                raise ValueError(f"{channel} not available")
+
+            df = pd.DataFrame(segments)
+            df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+
+            if channel == "ECG1":
+                df, correction_stats = correct_ecg1_fragment_timestamps_v6(df)
+
+            reasons = Counter()
+            recorded_intervals, accepted_intervals = [], []
+            accepted_fragments = total_fragments = 0
+
+            for row in df.itertuples(index=False):
+                fs = row.sample_rate_hz
+                raw = np.asarray(row.raw_values)
+
+                if not np.isfinite(fs) or fs <= 0:
+                    continue
+
+                start = (row.timestamp - in_or).total_seconds()
+                end = start + len(raw) / fs
+                left, right = max(0.0, start), min(surgery_sec, end)
+
+                if right <= left:
+                    continue
+
+                total_fragments += 1
+                recorded_intervals.append((left, right))
+
+                result = assess_ecg_fragment(raw, fs, channel)
+                reasons[result["reason"]] += 1
+
+                if result["SQA_pass"]:
+                    accepted_fragments += 1
+                    accepted_intervals.append((left, right))
+
+                key = (channel, result["reason"])
+                if key not in examples:
+                    examples[key] = (log_id, fs, raw.copy())
+
+            recorded_sec = unique_duration(recorded_intervals)
+            accepted_sec = unique_duration(accepted_intervals)
+
+            record = {
+                "LOG_ID": log_id, "channel": channel,
+                "surgery_minutes": surgery_sec / 60,
+                "total_fragments": total_fragments,
+                "accepted_fragments": accepted_fragments,
+                "rejected_fragments": total_fragments - accepted_fragments,
+                "fragment_pass_pct": 100 * accepted_fragments / total_fragments if total_fragments else 0,
+                "recorded_sec": recorded_sec,
+                "accepted_sec": accepted_sec,
+                "recorded_coverage_pct": 100 * recorded_sec / surgery_sec,
+                "SQA_coverage_pct": 100 * accepted_sec / surgery_sec,
+                "SQA_pass": accepted_sec > 0
+            }
+            record.update({f"reason_{k}": v for k, v in reasons.items()})
+            records.append(record)
+
+        except Exception as e:
+            errors.append({"LOG_ID": log_id, "channel": channel, "error": str(e)})
+
+    df_results = pd.DataFrame(records)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "channel", "error"])
+
+    if df_results.empty:
+        print(df_errors.to_string(index=False))
+        return df_results
+
+    reason_cols = [c for c in df_results if c.startswith("reason_")]
+    df_results[reason_cols] = df_results[reason_cols].fillna(0).astype(int)
+
+    columns = [
+        "LOG_ID", "channel", "recorded_coverage_pct", "SQA_coverage_pct",
+        "total_fragments", "accepted_fragments", "rejected_fragments",
+        "fragment_pass_pct", "SQA_pass"
+    ]
+
+    print("\nIndividual ECG SQA results:")
+    print(df_results[columns].round(3).to_string(index=False))
+
+    print("\nECG fragment rejection summary:")
+    print(df_results.groupby("channel")[reason_cols].sum().T.to_string())
+
+    print("\nMedian ECG coverage:")
+    print(df_results.groupby("channel")[
+        ["recorded_coverage_pct", "SQA_coverage_pct", "fragment_pass_pct"]
+    ].median().round(3).to_string())
+
+    print("\nECG SQA status:")
+    print(pd.crosstab(df_results["channel"], df_results["SQA_pass"]))
+
+    df_results.to_csv(OUTPUT_DIR / "ECG_SQA_results.csv", index=False)
+    df_errors.to_csv(OUTPUT_DIR / "ECG_SQA_errors.csv", index=False)
+
+    # Export representative accepted and rejected fragments
+    if examples:
+        fig, axes = plt.subplots(len(examples), 1, figsize=(12, 2.5 * len(examples)))
+        for ax, ((channel, reason), (log_id, fs, raw)) in zip(np.atleast_1d(axes), examples.items()):
+            ax.plot(np.arange(len(raw)) / fs, raw, linewidth=0.8)
+            ax.set_title(f"{channel} | {reason} | {log_id}")
+            ax.set_ylabel("Digital samples")
+            ax.set_xlabel("Elapsed time (s)")
+            ax.grid(alpha=0.2)
+
+        fig.tight_layout()
+        fig.savefig(OUTPUT_DIR / "ECG_SQA_examples.png", dpi=150)
+        plt.close(fig)
+
+    print(f"\nCompleted: {len(df_results)}/{len(tasks)}")
+    print(f"Errors: {len(df_errors)}")
+    print(f"Output: {OUTPUT_DIR}")
+    return df_results
+
+
+def detect_ecg_rpeaks(signal, fs):
+    """Experimental QRS detection using bandpass filtering and adaptive thresholds."""
+    from scipy.signal import butter, sosfiltfilt, find_peaks
+
+    signal = np.asarray(signal, dtype=float)
+
+    if len(signal) < fs or not np.isfinite(signal).all() or np.ptp(signal) == 0:
+        return np.array([], dtype=int)
+
+    sos = butter(3, [5, 25], btype="bandpass", fs=fs, output="sos")
+    filtered = sosfiltfilt(sos, signal)
+
+    # QRS energy envelope
+    width = max(1, int(0.08 * fs))
+    energy = np.convolve(filtered ** 2, np.ones(width) / width, mode="same")
+
+    # Adaptive detection in local 10-second windows
+    window = int(10 * fs)
+    context = int(0.35 * fs)
+    candidates = []
+
+    for start in range(0, len(signal), window):
+        end = min(start + window, len(signal))
+        left, right = max(0, start - context), min(len(signal), end + context)
+        local = energy[left:right]
+
+        median = np.median(local)
+        mad = np.median(np.abs(local - median))
+        p95 = np.percentile(local, 95)
+
+        if p95 <= 0:
+            continue
+
+        height = max(median + 3 * mad, 0.12 * p95)
+        prominence = max(3 * mad, 0.08 * p95)
+
+        peaks, _ = find_peaks(local, height=height, prominence=prominence, distance=int(0.25 * fs))
+        peaks = peaks + left
+        candidates.extend(peaks[(peaks >= start) & (peaks < end)])
+
+    # Refine QRS candidates using the filtered signal
+    radius = int(0.08 * fs)
+    edge = int(0.10 * fs)
+    rpeaks = []
+
+    for peak in sorted(candidates):
+        left, right = max(0, peak - radius), min(len(signal), peak + radius + 1)
+        refined = left + np.argmax(np.abs(filtered[left:right]))
+
+        if refined < edge or refined >= len(signal) - edge:
+            continue
+
+        if rpeaks and refined - rpeaks[-1] < int(0.25 * fs):
+            if abs(filtered[refined]) > abs(filtered[rpeaks[-1]]):
+                rpeaks[-1] = refined
+        else:
+            rpeaks.append(refined)
+
+    return np.asarray(rpeaks, dtype=int)
+
+
+
+def validate_ecg_rr_intervals(rpeaks, fs):
+    """Assess candidate RR intervals within one continuous ECG block."""
+    RR_MIN_SEC = 0.30
+    RR_MAX_SEC = 2.00
+    MAX_RELATIVE_CHANGE = 0.30
+
+    rpeaks = np.asarray(rpeaks, dtype=int)
+    rr = np.diff(rpeaks) / fs
+
+    df = pd.DataFrame({
+        "start_sample": rpeaks[:-1],
+        "end_sample": rpeaks[1:],
+        "RR_sec": rr
+    })
+
+    df["HR_bpm"] = np.divide(60, rr, out=np.full(len(rr), np.nan), where=rr > 0)
+    df["RR_valid"] = df["RR_sec"].between(RR_MIN_SEC, RR_MAX_SEC)
+    df["RR_local_median"] = df["RR_sec"].where(df["RR_valid"]).rolling(5, center=True, min_periods=3).median()
+    df["RR_relative_change"] = abs(df["RR_sec"] - df["RR_local_median"]) / df["RR_local_median"]
+    df["RR_suspect"] = df["RR_valid"] & df["RR_relative_change"].gt(MAX_RELATIVE_CHANGE)
+
+    df["reason"] = np.select(
+        [df["RR_sec"] < RR_MIN_SEC, df["RR_sec"] > RR_MAX_SEC, df["RR_suspect"]],
+        ["RR_too_short", "RR_too_long", "Local_RR_deviation"],
+        default="Pass"
+    )
+
+    return df
+
+
+
+def validate_ecg_rpeaks(log_ids=None, output_dir=None):
+    """Validate ECG R-peak detection and RR intervals."""
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    LOG_IDS = {
+        "ECG1": [
+            "a8b3adc665611bc2", "686ec9ce92878c97", "ad6f518279a39c5a",
+            "82bff3f6e8fc7069", "e3fe57ea15b1961e", "c6c81baee121e0cf"
+        ],
+        "GE_ECG": [
+            "55761b77e45ad15e", "debe08e49d53756d", "51277bef8f7804f0",
+            "fdc1f5df4be97b05", "40eaa8a6fc2033b2", "1ec3d5c5c0f24f92"
+        ]
+    }
+
+
+    if log_ids is not None:
+        LOG_IDS = log_ids
+
+    SAMPLING_RATES = {"ECG1": 300, "GE_ECG": 180}
+    ONE_SEC_NS = 1_000_000_000
+
+    OUTPUT_DIR = (
+        Path(output_dir)
+        if output_dir is not None
+        else Path(WAVEFORM_VALIDATION_DIR_M) / "ECG_Rpeak_validation"
+    )
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    records, rr_records, errors = [], [], []
+    tasks = [(channel, log_id) for channel, ids in LOG_IDS.items() for log_id in ids]
+
+    def reconstruct_blocks(df, fs, in_or, out_or):
+        """Keep only uninterrupted, non-overlapping SQA-passing fragments."""
+        df = df.reset_index(drop=True)
+        ts = df["timestamp"].astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+
+        native = np.array([
+            rate == fs and len(raw) == fs
+            for rate, raw in zip(df["sample_rate_hz"], df["raw_values"])
+        ])
+
+        inside = (ts >= pd.Timestamp(in_or).value) & (ts + ONE_SEC_NS <= pd.Timestamp(out_or).value)
+        indices = np.flatnonzero(native & inside)
+
+        # Exclude unresolved overlapping native fragments
+        order = indices[np.argsort(ts[indices], kind="stable")]
+        overlap = np.diff(ts[order]) < ONE_SEC_NS
+        ambiguous = set(order[:-1][overlap]) | set(order[1:][overlap])
+
+        for filename, group in df.groupby("filename", sort=False):
+            parts, block_start, previous_end = [], None, None
+
+            for row in group.itertuples():
+                idx = row.Index
+                timestamp = ts[idx]
+
+                accepted = (
+                    native[idx] and inside[idx] and idx not in ambiguous
+                    and assess_ecg_fragment(row.raw_values, fs, row.channel)["SQA_pass"]
+                )
+
+                if parts and (not accepted or timestamp != previous_end):
+                    yield block_start, np.concatenate(parts)
+                    parts, block_start, previous_end = [], None, None
+
+                if not accepted:
+                    continue
+
+                if block_start is None:
+                    block_start = row.timestamp
+
+                parts.append(np.asarray(row.raw_values, dtype=float))
+                previous_end = timestamp + ONE_SEC_NS
+
+            if parts:
+                yield block_start, np.concatenate(parts)
+
+    for channel, log_id in tqdm(tasks, desc="ECG R-peak validation", unit="procedure"):
+        try:
+            fs = SAMPLING_RATES[channel]
+            files = df_aligned.loc[df_aligned["LOG_ID"].eq(log_id)]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = boundaries["IN_OR_UTC"], boundaries["OUT_OR_UTC"]
+            surgery_sec = boundaries["surgery_sec"]
+
+            segments = []
+            for row in files.itertuples(index=False):
+                for seg in decode_waveform_file(row.filepath):
+                    if seg["channel"] == channel:
+                        segments.append({
+                            **seg, "filename": str(row.filepath),
+                            "timestamp": seg["timestamp_utc"]
+                        })
+
+            if not segments:
+                raise ValueError(f"{channel} not available")
+
+            df = pd.DataFrame(segments)
+            df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+
+            if channel == "ECG1":
+                df, _ = correct_ecg1_fragment_timestamps_v6(df)
+
+            n_blocks = n_rpeaks = n_rr = n_valid = n_suspect = 0
+            signal_sec = valid_rr_sec = 0.0
+            local_rr, examples = [], []
+
+            for block_id, (start, signal) in enumerate(reconstruct_blocks(df, fs, in_or, out_or)):
+                peaks = detect_ecg_rpeaks(signal, fs)
+                rr = validate_ecg_rr_intervals(peaks, fs)
+
+                n_blocks += 1
+                n_rpeaks += len(peaks)
+                n_rr += len(rr)
+                n_valid += int(rr["RR_valid"].sum())
+                n_suspect += int(rr["RR_suspect"].sum())
+
+                signal_sec += len(signal) / fs
+                valid_rr_sec += rr.loc[rr["RR_valid"], "RR_sec"].sum()
+
+                if not rr.empty:
+                    rr.insert(0, "LOG_ID", log_id)
+                    rr.insert(1, "channel", channel)
+                    rr.insert(2, "block_id", block_id)
+                    rr["timestamp"] = start + pd.to_timedelta(rr["start_sample"] / fs, unit="s")
+                    local_rr.append(rr)
+
+                # Preserve a first example and a longer example
+                n = min(len(signal), 10 * fs)
+                example = (start, signal[:n].copy(), peaks[peaks < n])
+
+                if not examples:
+                    examples.append(example)
+                elif len(examples) == 1 and n > len(examples[0][1]):
+                    examples.append(example)
+                elif len(examples) == 2 and n > len(examples[1][1]):
+                    examples[1] = example
+
+            rr_records.extend(local_rr)
+
+            records.append({
+                "LOG_ID": log_id, "channel": channel,
+                "surgery_minutes": surgery_sec / 60,
+                "SQA_signal_coverage_pct": 100 * signal_sec / surgery_sec,
+                "blocks": n_blocks, "SQA_signal_sec": signal_sec,
+                "R_peaks": n_rpeaks, "RR_intervals": n_rr,
+                "valid_RR": n_valid, "suspect_RR": n_suspect,
+                "rejected_RR": n_rr - n_valid,
+                "RR_pass_pct": 100 * n_valid / n_rr if n_rr else np.nan,
+                "valid_RR_sec": valid_rr_sec,
+                "RR_coverage_pct": 100 * valid_rr_sec / surgery_sec,
+                "RR_available": n_valid > 0
+            })
+
+            if examples:
+                fig, axes = plt.subplots(len(examples), 1, figsize=(14, 3 * len(examples)))
+
+                for ax, (start, signal, peaks) in zip(np.atleast_1d(axes), examples):
+                    time = np.arange(len(signal)) / fs
+                    ax.plot(time, signal, color="tab:blue", linewidth=0.9)
+                    ax.scatter(peaks / fs, signal[peaks], color="red", s=18, label="Detected QRS")
+                    ax.set_title(f"{channel} | {log_id} | {start} | Peaks: {len(peaks)}")
+                    ax.set_xlabel("Elapsed time (s)")
+                    ax.set_ylabel("Digital samples")
+                    ax.grid(alpha=0.2)
+                    ax.legend()
+
+                fig.tight_layout()
+                fig.savefig(OUTPUT_DIR / f"{log_id}_{channel}_Rpeaks.png", dpi=150)
+                plt.close(fig)
+
+        except Exception as e:
+            errors.append({"LOG_ID": log_id, "channel": channel, "error": str(e)})
+
+    df_results = pd.DataFrame(records)
+    df_rr = pd.concat(rr_records, ignore_index=True) if rr_records else pd.DataFrame()
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "channel", "error"])
+
+    if not df_results.empty:
+        print("\nIndividual ECG R-peak and RR validation:")
+        print(df_results.round(3).to_string(index=False))
+
+        print("\nAggregate ECG comparison:")
+        print(df_results.groupby("channel")[
+            ["blocks", "SQA_signal_sec", "R_peaks", "RR_intervals",
+             "valid_RR", "suspect_RR", "rejected_RR", "valid_RR_sec"]
+        ].sum().T.to_string())
+
+        print("\nMedian RR coverage:")
+        print(df_results.groupby("channel")["RR_coverage_pct"].median().round(3).to_string())
+
+    if not df_rr.empty:
+        print("\nRR interval classification:")
+        print(pd.crosstab(df_rr["channel"], df_rr["reason"]).to_string())
+
+    df_results.to_csv(OUTPUT_DIR / "ECG_Rpeak_summary.csv", index=False)
+    df_rr.to_csv(OUTPUT_DIR / "ECG_RR_intervals.csv", index=False)
+    df_errors.to_csv(OUTPUT_DIR / "ECG_Rpeak_errors.csv", index=False)
+
+    print(f"\nCompleted: {len(df_results)}/{len(tasks)}")
+    print(f"Errors: {len(df_errors)}")
+    print(f"Output: {OUTPUT_DIR}")
+
+    return df_results
+
+
+
+def compute_ecg_features(df_rr, surgery_minutes):
+    """Compute ECG predictors from validated RR intervals."""
+
+    ECG_FEATURES = [
+        "tachy_dur",
+        "brady_dur",
+        "TWA_tachy",
+        "TWA_brady",
+        "SDNN",
+        "RMSSD",
+        "pNN50",
+        "ectopic_density"
+    ]
+
+    TACHY_THRESHOLD = 100
+    BRADY_THRESHOLD = 50
+    PREMATURE_RR_RATIO = 0.80
+
+    features = dict.fromkeys(ECG_FEATURES, np.nan)
+
+    metadata = {
+        "ECG_valid_RR": 0,
+        "ECG_clean_RR": 0,
+        "ECG_suspect_RR": 0,
+        "ECG_valid_RR_sec": 0.0,
+        "ECG_clean_RR_sec": 0.0,
+        "ECG_HRV_pairs": 0,
+        "ECG_premature_candidates": 0,
+        "ECG_premature_evaluable_RR": 0
+    }
+
+    if df_rr.empty:
+        return {**features, **metadata}
+
+    if not np.isfinite(surgery_minutes) or surgery_minutes <= 0:
+        raise ValueError("Invalid surgery duration")
+
+    df_rr = df_rr.sort_values(
+        ["block_id", "start_sample"]
+    ).reset_index(drop=True)
+
+    # 1. Separate valid and clean RR intervals
+    valid = df_rr["RR_valid"] & df_rr["RR_sec"].gt(0)
+
+    clean = (
+        valid
+        & df_rr["reason"].eq("Pass")
+    )
+
+    suspect = valid & df_rr["RR_suspect"]
+
+    rr_valid = df_rr.loc[valid, "RR_sec"].to_numpy()
+    rr_clean = df_rr.loc[clean, "RR_sec"].to_numpy()
+
+    metadata.update({
+        "ECG_valid_RR": int(valid.sum()),
+        "ECG_clean_RR": int(clean.sum()),
+        "ECG_suspect_RR": int(suspect.sum()),
+        "ECG_valid_RR_sec": rr_valid.sum(),
+        "ECG_clean_RR_sec": rr_clean.sum()
+    })
+
+    ################################
+    # 2. Heart rate burden
+    ################################
+
+    if len(rr_valid) > 0:
+
+        hr = 60.0 / rr_valid
+
+        tachy_dur = rr_valid[hr > TACHY_THRESHOLD].sum() / 60
+        brady_dur = rr_valid[hr < BRADY_THRESHOLD].sum() / 60
+
+        features.update({
+            "tachy_dur": tachy_dur,
+            "brady_dur": brady_dur,
+            "TWA_tachy": tachy_dur / surgery_minutes,
+            "TWA_brady": brady_dur / surgery_minutes
+        })
+
+    ################################
+    # 3. SDNN
+    ################################
+
+    if len(rr_clean) >= 2:
+
+        rr_ms = rr_clean * 1000
+
+        features["SDNN"] = np.std(rr_ms, ddof=1)
+
+    ################################
+    # 4. RMSSD and pNN50
+    ################################
+
+    consecutive = (
+        clean
+        & clean.shift(1, fill_value=False)
+        & df_rr["block_id"].eq(df_rr["block_id"].shift())
+        & df_rr["start_sample"].eq(df_rr["end_sample"].shift())
+    )
+
+    diff_rr = (
+        df_rr["RR_sec"].diff() * 1000
+    ).loc[consecutive].to_numpy()
+
+    metadata["ECG_HRV_pairs"] = len(diff_rr)
+
+    if len(diff_rr) > 0:
+
+        features["RMSSD"] = np.sqrt(
+            np.mean(diff_rr ** 2)
+        )
+
+        # Exclude exactly 50-ms differences despite floating-point errors
+        features["pNN50"] = (
+            np.mean(np.round(np.abs(diff_rr), 9) > 50.0) * 100
+        )
+
+    ################################
+    # 5. Estimated premature beat density
+    ################################
+
+    evaluable = (
+        valid
+        & df_rr["RR_local_median"].notna()
+        & df_rr["RR_local_median"].gt(0)
+    )
+
+    premature = (
+        evaluable
+        & (
+            df_rr["RR_sec"]
+            < PREMATURE_RR_RATIO * df_rr["RR_local_median"]
+        )
+    )
+
+    metadata["ECG_premature_candidates"] = int(premature.sum())
+    metadata["ECG_premature_evaluable_RR"] = int(evaluable.sum())
+
+    if evaluable.sum() > 0:
+
+        features["ectopic_density"] = (
+            premature.sum() / evaluable.sum() * 1000
+        )
+
+    return {**features, **metadata}
+
+
+
+def validate_ecg_features():
+    """Validate ECG predictors using previously exported RR intervals."""
+
+    OUTPUT_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ECG_feature_validation"
+    )
+
+    RPEAK_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ECG_Rpeak_validation"
+    )
+
+    SQA_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "ECG_SQA_validation"
+    )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    ################################
+    # 1. Load existing validation results
+    ################################
+
+    df_summary = pd.read_csv(
+        RPEAK_DIR / "ECG_Rpeak_summary.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    df_rr = pd.read_csv(
+        RPEAK_DIR / "ECG_RR_intervals.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    df_sqa = pd.read_csv(
+        SQA_DIR / "ECG_SQA_results.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    df_summary = df_summary.merge(
+        df_sqa[[
+            "LOG_ID",
+            "channel",
+            "surgery_minutes",
+            "recorded_coverage_pct",
+            "SQA_coverage_pct"
+        ]],
+        on=["LOG_ID", "channel"],
+        how="left",
+        validate="one_to_one"
+    )
+
+    if df_summary["surgery_minutes"].isna().any():
+        raise ValueError("Missing surgery duration")
+
+    if df_summary["LOG_ID"].duplicated().any():
+        raise ValueError(
+            "Multiple ECG channels per LOG_ID; channel selection required"
+        )
+
+    ################################
+    # 2. Compute individual ECG predictors
+    ################################
+
+    records = []
+
+    for row in tqdm(
+        df_summary.itertuples(index=False),
+        total=len(df_summary),
+        desc="ECG feature validation",
+        unit="procedure"
+    ):
+
+        rr = df_rr.loc[
+            df_rr["LOG_ID"].eq(row.LOG_ID)
+            & df_rr["channel"].eq(row.channel)
+        ].copy()
+
+        features = compute_ecg_features(
+            rr,
+            row.surgery_minutes
+        )
+
+        # Verify consistency with previous RR validation
+        if features["ECG_valid_RR"] != row.valid_RR:
+            raise ValueError(
+                f"RR count mismatch: {row.LOG_ID}"
+            )
+
+        if not np.isclose(
+            features["ECG_valid_RR_sec"],
+            row.valid_RR_sec
+        ):
+            raise ValueError(
+                f"RR duration mismatch: {row.LOG_ID}"
+            )
+
+        records.append({
+            **row._asdict(),
+            "ECG_selected_channel": (
+                row.channel
+                if features["ECG_valid_RR"] > 0
+                else None
+            ),
+            **features
+        })
+
+    df_features = pd.DataFrame(records)
+
+    ECG_FEATURES = [
+        "tachy_dur",
+        "brady_dur",
+        "TWA_tachy",
+        "TWA_brady",
+        "SDNN",
+        "RMSSD",
+        "pNN50",
+        "ectopic_density"
+    ]
+
+    df_features["ECG_available_features"] = (
+        df_features[ECG_FEATURES].notna().sum(axis=1)
+    )
+
+    ################################
+    # 3. Validation summary
+    ################################
+
+    print("\nIndividual ECG features:")
+
+    columns = [
+        "LOG_ID",
+        "channel",
+        "RR_coverage_pct",
+        "ECG_clean_RR",
+        "ECG_HRV_pairs"
+    ] + ECG_FEATURES
+
+    print(
+        df_features[columns]
+        .round(3)
+        .to_string(index=False)
+    )
+
+    print("\nECG feature availability:")
+    print(df_features[ECG_FEATURES].notna().sum())
+
+    print("\nAvailable predictors per LOG_ID:")
+    print(
+        df_features["ECG_available_features"]
+        .value_counts()
+        .sort_index()
+    )
+
+    print("\nFeature availability by channel:")
+    print(pd.crosstab(
+        df_features["channel"],
+        df_features["ECG_available_features"]
+    ))
+
+    ################################
+    # 4. Export
+    ################################
+
+    OUTPUT_CSV = OUTPUT_DIR / "ECG_features_test.csv"
+
+    df_features.to_csv(OUTPUT_CSV, index=False)
+
+    print(f"\nCompleted: {len(df_features)}/{len(df_summary)}")
+    print(f"Exported: {OUTPUT_CSV}")
+
+    return df_features
+
+
+
+def validate_ecg_random(sample_size=20, random_seed=42):
+    """Stratified random ECG feature and channel selection validation."""
+
+    BASE_DIR = Path(WAVEFORM_VALIDATION_DIR_M)
+
+    if sample_size <= 0 or sample_size % 4 != 0:
+        raise ValueError(
+            "sample_size must be a positive multiple of 4"
+        )
+
+    OUTPUT_DIR = (BASE_DIR / f"ECG_random_validation_{sample_size}" )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    SAMPLE_GROUPS = {
+        "ECG1_only": sample_size // 4,
+        "GE_ECG_only": sample_size // 4,
+        "Both_available": sample_size // 2
+    }
+
+    ECG_FEATURES = [
+        "tachy_dur",
+        "brady_dur",
+        "TWA_tachy",
+        "TWA_brady",
+        "SDNN",
+        "RMSSD",
+        "pNN50",
+        "ectopic_density"
+    ]
+
+    ################################
+    # 1. Load ECG channel availability
+    ################################
+
+    df_registry = pd.read_csv(BASE_DIR / "ECG_channel_availability" / "ECG_channel_availability.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    if df_registry["LOG_ID"].duplicated().any():
+        raise ValueError("Duplicated LOG_IDs in ECG registry")
+
+    ################################
+    # 2. Exclude previous validation cases
+    ################################
+
+    df_previous = pd.read_csv(BASE_DIR / "ECG_Rpeak_validation" / "ECG_Rpeak_summary.csv",
+                              dtype={"LOG_ID": str})
+
+    df_registry = df_registry.loc[~df_registry["LOG_ID"].isin(df_previous["LOG_ID"])].sort_values("LOG_ID")
+
+    ################################
+    # 3. Stratified random selection
+    ################################
+
+    selected = []
+
+    for status, n in SAMPLE_GROUPS.items():
+        candidates = df_registry.loc[df_registry["ECG_availability_status"].eq(status)]
+
+        if len(candidates) < n:
+            raise ValueError(f"Insufficient candidates: {status}")
+
+        selected.append(candidates.sample(n=n, random_state=random_seed))
+
+    df_selected = pd.concat(selected, ignore_index=True)
+
+    df_selected.to_csv(OUTPUT_DIR / "ECG_selected_LOG_IDs.csv", index=False)
+
+    print("\nSelected ECG groups:")
+    print(df_selected["ECG_availability_status"].value_counts())
+
+    ################################
+    # 4. Prepare channel-specific tasks
+    ################################
+
+    LOG_IDS = {
+        "ECG1": df_selected.loc[
+            df_selected["ECG_availability_status"].isin(
+                ["ECG1_only", "Both_available"]
+            ),
+            "LOG_ID"
+        ].tolist(),
+
+        "GE_ECG": df_selected.loc[
+            df_selected["ECG_availability_status"].isin(
+                ["GE_ECG_only", "Both_available"]
+            ),
+            "LOG_ID"
+        ].tolist()
+    }
+
+    total_tasks = sum(map(len, LOG_IDS.values()))
+
+    print(f"\nTotal LOG_IDs: {len(df_selected)}")
+    print(f"ECG1 evaluations: {len(LOG_IDS['ECG1'])}")
+    print(f"GE_ECG evaluations: {len(LOG_IDS['GE_ECG'])}")
+    print(f"Total channel evaluations: {total_tasks}")
+
+    ################################
+    # 5. R-peak and RR validation
+    ################################
+    df_summary = validate_ecg_rpeaks(log_ids=LOG_IDS, output_dir=OUTPUT_DIR)
+
+    try:
+        df_rr = pd.read_csv(
+            OUTPUT_DIR / "ECG_RR_intervals.csv",
+            dtype={"LOG_ID": str}
+        )
+    except pd.errors.EmptyDataError:
+        df_rr = pd.DataFrame(columns=["LOG_ID", "channel"])
+
+    df_errors = pd.read_csv(OUTPUT_DIR / "ECG_Rpeak_errors.csv", dtype={"LOG_ID": str})
+
+    ################################
+    # 6. Compute channel-specific features
+    ################################
+    channel_records = []
+
+    for row in df_summary.itertuples(index=False):
+        rr = df_rr.loc[
+            df_rr["LOG_ID"].eq(row.LOG_ID)
+            & df_rr["channel"].eq(row.channel)
+        ].copy()
+
+        features = compute_ecg_features(rr, row.surgery_minutes)
+
+        if features["ECG_valid_RR"] != row.valid_RR:
+            raise ValueError(f"RR count mismatch: {row.LOG_ID}")
+
+        if not np.isclose(
+            features["ECG_valid_RR_sec"],
+            row.valid_RR_sec
+        ):
+            raise ValueError(f"RR duration mismatch: {row.LOG_ID}")
+
+        channel_records.append({
+            **row._asdict(),
+            **features
+        })
+
+    df_channels = pd.DataFrame(channel_records)
+
+    if df_channels.empty:
+        raise ValueError("No completed ECG channel evaluations")
+
+    df_channels["ECG_available_features"] = (df_channels[ECG_FEATURES].notna().sum(axis=1))
+
+    df_channels["ECG_clean_RR_coverage_pct"] = (
+        df_channels["ECG_clean_RR_sec"]
+        / (df_channels["surgery_minutes"] * 60)
+        * 100
+    )
+
+    df_channels["ECG_suspect_RR_pct"] = (
+        df_channels["ECG_suspect_RR"]
+        / df_channels["ECG_valid_RR"].replace(0, np.nan)
+        * 100
+    )
+
+    df_channels.to_csv(OUTPUT_DIR / "ECG_channel_features.csv", index=False)
+
+    ################################
+    # 7. Select one ECG channel per LOG_ID
+    ################################
+
+    final_records = []
+
+    for row in df_selected.itertuples(index=False):
+
+        log_id = row.LOG_ID
+
+        channels = df_channels.loc[
+            df_channels["LOG_ID"].eq(log_id)
+        ].copy()
+
+        expected = (
+            2 if row.ECG_availability_status == "Both_available"
+            else 1
+        )
+
+        valid = channels.loc[channels["ECG_valid_RR"].gt(0)].copy()
+
+        result = {
+            "LOG_ID": log_id,
+            "ECG_availability_status": row.ECG_availability_status,
+            "ECG_selected_channel": None,
+            "ECG_selection_status": "Neither_pass",
+            "ECG_available_features": 0,
+            **dict.fromkeys(ECG_FEATURES, np.nan)
+        }
+
+        # Do not silently interpret processing errors as SQA failures
+        if (len(channels) != expected or df_errors["LOG_ID"].eq(log_id).any()):
+            result["ECG_selection_status"] = "Incomplete_evaluation"
+
+        elif len(valid) > 0:
+
+            if expected == 2 and len(valid) == 2:
+                status = "Both_pass"
+
+            elif valid.iloc[0]["channel"] == "ECG1":
+                status = "ECG1_only_pass"
+
+            else:
+                status = "GE_ECG_only_pass"
+
+            # ECG1 is preferred only when all preceding criteria tie
+            valid["channel_priority"] = (valid["channel"].eq("ECG1").astype(int))
+
+            best = valid.sort_values(
+                [
+                    "ECG_clean_RR_sec",
+                    "ECG_valid_RR_sec",
+                    "ECG_suspect_RR_pct",
+                    "ECG_HRV_pairs",
+                    "channel_priority"
+                ],
+                ascending=[
+                    False,
+                    False,
+                    True,
+                    False,
+                    False
+                ]
+            ).iloc[0]
+
+            result.update(best.drop(labels=["channel_priority"]).to_dict())
+
+            result["ECG_selected_channel"] = best["channel"]
+            result["ECG_selection_status"] = status
+
+        final_records.append(result)
+
+    df_final = pd.DataFrame(final_records)
+
+    ################################
+    # 8. Export and summary
+    ################################
+
+    print("\nIndividual ECG channel comparison:")
+
+    print(
+        df_channels[[
+            "LOG_ID",
+            "channel",
+            "RR_coverage_pct",
+            "ECG_clean_RR_coverage_pct",
+            "ECG_suspect_RR_pct",
+            "ECG_HRV_pairs",
+            "ECG_available_features"
+        ]].round(3).to_string(index=False)
+    )
+
+    print("\nECG selection status:")
+    print(df_final["ECG_selection_status"].value_counts())
+
+    print("\nSelected ECG channels:")
+    print(
+        df_final["ECG_selected_channel"]
+        .fillna("None")
+        .value_counts()
+    )
+
+    print("\nFinal ECG feature availability:")
+    print(df_final[ECG_FEATURES].notna().sum())
+
+    print("\nAvailable predictors per LOG_ID:")
+    print(
+        df_final["ECG_available_features"]
+        .value_counts()
+        .sort_index()
+    )
+
+    print("\nFeature availability by selected channel:")
+    print(pd.crosstab(
+        df_final["ECG_selected_channel"].fillna("None"),
+        df_final["ECG_available_features"]
+    ))
+
+    df_final.to_csv(OUTPUT_DIR / "ECG_features_test_final.csv", index=False)
+
+    print(f"\nCompleted channel evaluations: {len(df_channels)}/{total_tasks}")
+    print(f"Final LOG_IDs: {len(df_final)}/{len(df_selected)}")
+    print(f"Processing errors: {len(df_errors)}")
+    print(f"Output: {OUTPUT_DIR}")
+
+    df_final = finalise_ecg_features(df_final)
+    df_final.to_csv(OUTPUT_DIR / "ECG_features_test_eligible.csv", index=False)
+
+    return df_final
+
+
+
+def finalise_ecg_features(df_ecg):
+    """Apply feature-specific ECG eligibility rules."""
+
+    MIN_VALID_RR_SEC = 60.0
+    MIN_CLEAN_RR = 30
+    MIN_HRV_PAIRS = 30
+    MIN_EVALUABLE_RR = 30
+
+    ECG_FEATURES = [
+        "tachy_dur",
+        "brady_dur",
+        "TWA_tachy",
+        "TWA_brady",
+        "SDNN",
+        "RMSSD",
+        "pNN50",
+        "ectopic_density"
+    ]
+
+    HR_BURDEN_FEATURES = [
+        "tachy_dur",
+        "brady_dur",
+        "TWA_tachy",
+        "TWA_brady"
+    ]
+
+    df = df_ecg.copy()
+
+    if df["LOG_ID"].duplicated().any():
+        raise ValueError("Duplicated LOG_IDs")
+
+    ################################
+    # 1. Identify ECG limitations
+    ################################
+
+    selected = df["ECG_selected_channel"].notna()
+
+    insufficient_rr = (
+        selected
+        & df["ECG_valid_RR_sec"].lt(MIN_VALID_RR_SEC)
+    )
+
+    insufficient_clean_rr = (
+        selected
+        & df["ECG_clean_RR"].lt(MIN_CLEAN_RR)
+    )
+
+    insufficient_hrv_pairs = (
+        selected
+        & df["ECG_HRV_pairs"].lt(MIN_HRV_PAIRS)
+    )
+
+    insufficient_local_rr = (
+        selected
+        & df["ECG_premature_evaluable_RR"].lt(
+            MIN_EVALUABLE_RR
+        )
+    )
+
+    # Conservative GE_ECG eligibility policy for MOVER
+    # based on the systematic recording gaps observed
+    # during the 100-LOG_ID validation.
+    ge_fragmented = (
+        df["ECG_selected_channel"].eq("GE_ECG")
+    )
+
+    ################################
+    # 2. Heart rate burden eligibility
+    ################################
+
+    df.loc[
+        insufficient_rr,
+        HR_BURDEN_FEATURES
+    ] = np.nan
+
+    df.loc[
+        ge_fragmented,
+        ["brady_dur", "TWA_brady"]
+    ] = np.nan
+
+    ################################
+    # 3. HRV eligibility
+    ################################
+
+    df.loc[
+        insufficient_clean_rr,
+        "SDNN"
+    ] = np.nan
+
+    df.loc[
+        insufficient_hrv_pairs,
+        ["RMSSD", "pNN50"]
+    ] = np.nan
+
+    df.loc[
+        ge_fragmented,
+        ["SDNN", "RMSSD", "pNN50"]
+    ] = np.nan
+
+    ################################
+    # 4. Premature interval estimation
+    ################################
+
+    df.loc[
+        insufficient_local_rr | ge_fragmented,
+        "ectopic_density"
+    ] = np.nan
+
+    ################################
+    # 5. Preserve eligibility metadata
+    ################################
+
+    df["ECG_fragmented_GE_ECG"] = ge_fragmented
+    df["ECG_insufficient_RR"] = insufficient_rr
+    df["ECG_insufficient_clean_RR"] = insufficient_clean_rr
+    df["ECG_insufficient_HRV_pairs"] = insufficient_hrv_pairs
+    df["ECG_insufficient_local_RR"] = insufficient_local_rr
+
+    df[ECG_FEATURES] = df[ECG_FEATURES].replace(
+        [np.inf, -np.inf], np.nan
+    )
+
+    df["ECG_available_features"] = (
+        df[ECG_FEATURES].notna().sum(axis=1)
+    )
+
+    ################################
+    # 6. Summary
+    ################################
+
+    print("\nFinal ECG feature availability:")
+    print(df[ECG_FEATURES].notna().sum())
+
+    print("\nAvailable predictors per LOG_ID:")
+    print(
+        df["ECG_available_features"]
+        .value_counts()
+        .sort_index()
+    )
+
+    print("\nFeature availability by selected channel:")
+    print(pd.crosstab(
+        df["ECG_selected_channel"].fillna("None"),
+        df["ECG_available_features"]
+    ))
+
+    return df
+
+
+
+def inspect_ppg_waveforms(channel="PLETH", sample_size=20, random_seed=42):
+    """Inspect PPG channel metadata, fragment timing and waveform continuity."""
+    from pathlib import Path
+    from zoneinfo import ZoneInfo
+    import numpy as np
+    import pandas as pd
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from tqdm import tqdm
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+
+    OUTPUT_DIR = Path(WAVEFORM_VALIDATION_DIR_M) / f"{channel}_initial_inspection"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    LOCAL_TZ = ZoneInfo("America/Los_Angeles")
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    df = df.loc[df["LOG_ID"].notna()].copy()
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+
+    ################################
+    # Select confirmed PPG procedures
+    ################################
+
+    AVAILABILITY_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "PPG_channel_availability"
+    )
+
+    candidates = pd.read_csv(
+        AVAILABILITY_DIR / "PLETH_available_LOG_IDs.csv",
+        dtype={"LOG_ID": str}
+    )
+
+    candidate_ids = pd.Series(
+        sorted(candidates["LOG_ID"].dropna().unique())
+    )
+
+    log_ids = candidate_ids.sample(
+        n=min(sample_size, len(candidate_ids)),
+        random_state=random_seed
+    ).tolist()
+
+    print(f"\nTarget PPG channel: {channel}")
+    print(f"Confirmed candidate LOG_IDs: {len(candidate_ids):,}")
+    print(f"Selected LOG_IDs: {len(log_ids)}")
+
+
+    pd.DataFrame({"LOG_ID": log_ids}).to_csv(OUTPUT_DIR / "PPG_cohort.csv", index=False)
+    inventory, metadata, timing, archives, errors = [], [], [], [], []
+    plot_count = 0
+
+    def plot_fragments(rows, log_id, filename):
+        fig, axes = plt.subplots(2, 1, figsize=(18, 7), sharey=True)
+        sequential_start = rows[0].timestamp
+        for i, row in enumerate(rows):
+            raw = np.asarray(row.raw_values, dtype=float)
+            fs = row.sample_rate_hz
+            elapsed = np.arange(len(raw)) / fs / 86400
+            original_x = mdates.date2num(row.timestamp.to_pydatetime()) + elapsed
+            sequential_x = mdates.date2num(sequential_start.to_pydatetime()) + elapsed
+            color = plt.cm.tab10(i % 10)
+
+            axes[0].plot(original_x, raw, color=color, lw=0.9, label=f"Fragment {i + 1}")
+            axes[1].plot(sequential_x, raw, color=color, lw=0.9, label=f"Fragment {i + 1}")
+
+            for ax, x in zip(axes, [original_x, sequential_x]):
+                ax.axvline(x[0], color=color, linestyle=":", alpha=0.5)
+
+            sequential_start += pd.Timedelta(seconds=len(raw) / fs)
+
+        axes[0].set_title("A. Original timestamp-based placement")
+        axes[1].set_title("B. Sequential samples in decoder-returned order")
+
+        for ax in axes:
+            ax.set_ylabel("Digital samples")
+            ax.set_xlabel("MOVER local recording time")
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M:%S", tz=LOCAL_TZ))
+            ax.grid(alpha=0.2)
+            ax.legend(loc="upper right", ncol=min(len(rows), 7), fontsize=8)
+
+        fig.suptitle(f"{channel} fragment continuity | {log_id}\n{filename}")
+        fig.tight_layout()
+        fig.savefig(OUTPUT_DIR / f"{log_id}_{channel}_continuity.png", dpi=180)
+        plt.close(fig)
+
+    for log_id in tqdm(log_ids, desc=f"{channel} initial inspection", unit="procedure"):
+        try:
+            files = df.loc[df["LOG_ID"].eq(log_id)]
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            bounds = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = bounds["IN_OR_UTC"], bounds["OUT_OR_UTC"]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+            segments, available_channels = [], set()
+
+            # Decode original waveform fragments
+            for file in files.itertuples(index=False):
+                try:
+                    decoded = decode_waveform_file(file.filepath)
+                except Exception as exc:
+                    errors.append({"LOG_ID": log_id, "filename": file.filename, "error": str(exc)})
+                    continue
+
+                for seg in decoded:
+                    fs = float(seg["sample_rate_hz"])
+                    raw = np.asarray(seg["raw_values"])
+                    start = pd.Timestamp(seg["timestamp_utc"])
+
+                    if not np.isfinite(fs) or fs <= 0 or len(raw) == 0:
+                        continue
+
+                    duration = len(raw) / fs
+                    end = start + pd.Timedelta(seconds=duration)
+
+                    if end <= in_or or start >= out_or:
+                        continue
+
+                    available_channels.add(seg["channel"])
+
+                    if seg["channel"] != channel:
+                        continue
+
+                    segments.append({
+                        **seg, "filename": file.filename,
+                        "timestamp": start, "end": end,
+                        "duration_sec": duration
+                    })
+
+            inventory.extend({"LOG_ID": log_id, "channel": c} for c in sorted(available_channels, key=str))
+            if not segments:
+                continue
+
+            ecg = pd.DataFrame(segments)
+
+            # Sampling and calibration metadata
+            for keys, group in ecg.groupby(
+                ["sample_rate_hz", "gain_original", "offset"], dropna=False
+            ):
+                fs, gain, offset = keys
+                metadata.append({
+                    "LOG_ID": log_id, "channel": channel,
+                    "sampling_rate": fs, "gain_original": gain, "offset": offset,
+                    "fragments": len(group),
+                    "median_points": group["decoded_points"].median(),
+                    "median_fragment_sec": group["duration_sec"].median(),
+                    "point_count_mismatch": group["decoded_points"].ne(group["expected_points"]).sum()
+                })
+
+            # Inspect original decoder-returned fragment order
+            gaps, duplicates, payload_duplicates = [], [], []
+            overlaps, positive_gaps, contiguous = [], [], []
+            seam_jumps, native_changes = [], []
+            flat_fragments = extreme_samples = total_samples = 0
+            complete_fragments = 0
+            best_example, best_score = None, -1
+
+            for filename, archive in ecg.groupby("filename", sort=False):
+                archive = archive.loc[archive["timestamp"].ge(in_or) & archive["end"].le(out_or)]
+                rows = list(archive.itertuples(index=False))
+
+                if not rows:
+                    continue
+
+                complete_fragments += len(rows)
+                sample_sec = archive["duration_sec"].sum()
+                span_sec = (archive["end"].max() - archive["timestamp"].min()).total_seconds()
+
+                archives.append({
+                    "LOG_ID": log_id, "channel": channel, "filename": filename,
+                    "fragments": len(rows),
+                    "sample_duration_sec": sample_sec,
+                    "timestamp_span_sec": span_sec,
+                    "duration_difference_sec": sample_sec - span_sec
+                })
+
+                for row in rows:
+                    raw = np.asarray(row.raw_values)
+                    total_samples += len(raw)
+                    extreme_samples += np.isin(raw, [-32768, -32767, 32767]).sum()
+                    flat_fragments += int(np.min(raw) == np.max(raw))
+
+                for i in range(1, len(rows)):
+                    previous, current = rows[i - 1], rows[i]
+                    fs = current.sample_rate_hz
+
+                    if previous.sample_rate_hz != fs:
+                        continue
+
+                    gap = (current.timestamp - previous.end).total_seconds()
+                    tolerance = 0.5 / fs
+                    a = np.asarray(previous.raw_values, dtype=float)
+                    b = np.asarray(current.raw_values, dtype=float)
+
+                    gaps.append(gap * 1000)
+                    duplicates.append(current.timestamp == previous.timestamp)
+                    payload_duplicates.append(np.array_equal(a, b))
+                    overlaps.append(gap < -tolerance)
+                    positive_gaps.append(gap > tolerance)
+                    contiguous.append(abs(gap) <= tolerance)
+
+                    if min(len(a), len(b)) > 1 and np.ptp(a) > 0 and np.ptp(b) > 0:
+                        seam_jumps.append(abs(b[0] - a[-1]))
+                        native_changes.append(np.median(np.r_[np.abs(np.diff(a)), np.abs(np.diff(b))]))
+
+                        score = 2 if current.timestamp == previous.timestamp else int(abs(gap) > tolerance)
+                        if score > best_score:
+                            best_example = (filename, rows[max(0, i - 3):i + 4])
+                            best_score = score
+
+            timing.append({
+                "LOG_ID": log_id, "channel": channel,
+                "fragments": len(ecg),
+                "complete_fragments": complete_fragments,
+                "fragment_pairs": len(gaps),
+                "nominal_recorded_sec": ecg["duration_sec"].sum(),
+                "median_gap_ms": np.median(gaps) if gaps else np.nan,
+                "p5_gap_ms": np.percentile(gaps, 5) if gaps else np.nan,
+                "p95_gap_ms": np.percentile(gaps, 95) if gaps else np.nan,
+                "duplicate_timestamp_pct": 100 * np.mean(duplicates) if gaps else np.nan,
+                "duplicate_payload_pct": 100 * np.mean(payload_duplicates) if gaps else np.nan,
+                "overlap_pct": 100 * np.mean(overlaps) if gaps else np.nan,
+                "positive_gap_pct": 100 * np.mean(positive_gaps) if gaps else np.nan,
+                "contiguous_pct": 100 * np.mean(contiguous) if gaps else np.nan,
+                "median_seam_jump": np.median(seam_jumps) if seam_jumps else np.nan,
+                "median_native_change": np.median(native_changes) if native_changes else np.nan,
+                "flat_fragments": flat_fragments,
+                "flat_fragment_pct": 100 * flat_fragments / complete_fragments if complete_fragments else np.nan,
+                "extreme_digital_pct": 100 * extreme_samples / total_samples if total_samples else np.nan
+            })
+
+            if best_example is not None and plot_count < 3:
+                filename, rows = best_example
+                plot_fragments(rows, log_id, filename)
+                plot_count += 1
+
+        except Exception as exc:
+            errors.append({"LOG_ID": log_id, "filename": None, "error": str(exc)})
+            tqdm.write(f"ERROR {log_id}: {exc}")
+
+    df_inventory = pd.DataFrame(inventory, columns=["LOG_ID", "channel"])
+    df_metadata = pd.DataFrame(metadata)
+    df_timing = pd.DataFrame(timing)
+    df_archives = pd.DataFrame(archives)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "filename", "error"])
+
+    print("\nWaveform channel inventory:")
+    print(df_inventory.groupby("channel")["LOG_ID"].nunique().sort_values(ascending=False).to_string())
+
+    if not df_metadata.empty:
+        print("\nECG sampling and calibration metadata:")
+        print(df_metadata.groupby(
+            ["channel", "sampling_rate", "gain_original", "offset"], dropna=False
+        ).agg(
+            LOG_IDs=("LOG_ID", "nunique"),
+            fragments=("fragments", "sum"),
+            median_points=("median_points", "median"),
+            median_fragment_sec=("median_fragment_sec", "median"),
+            point_count_mismatch=("point_count_mismatch", "sum")
+        ).round(3).to_string())
+
+    if not df_timing.empty:
+        print("\nIndividual ECG fragment timing:")
+        print(df_timing.round(3).to_string(index=False))
+        print("\nECG channel timing summary:")
+        print(df_timing.drop(columns="LOG_ID").groupby("channel").median(numeric_only=True).round(3).T)
+
+    if not df_archives.empty:
+        print("\nECG archive duration comparison:")
+        print(df_archives.groupby("channel").agg(
+            archives=("filename", "size"),
+            sample_duration_sec=("sample_duration_sec", "sum"),
+            timestamp_span_sec=("timestamp_span_sec", "sum"),
+            median_duration_difference_sec=("duration_difference_sec", "median")
+        ).round(3).to_string())
+
+    for name, result in [
+        ("ECG_channel_inventory", df_inventory),
+        ("ECG_metadata", df_metadata),
+        ("ECG_fragment_timing", df_timing),
+        ("ECG_archive_duration", df_archives),
+        ("ECG_errors", df_errors)
+    ]:
+        result.to_csv(OUTPUT_DIR / f"{name}.csv", index=False)
+
+    available_ids = df_inventory.loc[df_inventory["channel"].eq(channel), "LOG_ID"].nunique()
+    print(f"\nSelected LOG_IDs: {len(log_ids)}")
+    print(f"LOG_IDs containing {channel}: {available_ids}")
+    print(f"Archive/procedure errors: {len(df_errors)}")
+    print(f"Output: {OUTPUT_DIR}")
+    return df_timing
+
+
+
+
+def inspect_ppg_channel_availability():
+    """Screen intraoperative PLETH availability before SQA."""
+
+    import gzip
+    import re
+    from waveform_decode import (
+        decode_waveform_file,
+        standardise_surgical_timestamps
+    )
+
+    CHANNEL = "PLETH"
+
+    OUTPUT_DIR = (
+        Path(WAVEFORM_VALIDATION_DIR_M)
+        / "PPG_channel_availability"
+    )
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    OUTPUT_CSV = OUTPUT_DIR / "PPG_channel_availability.csv"
+
+    CHANNEL_PATTERN = re.compile(
+        rb"""<mg\b[^>]*\bname\s*=\s*["']PLETH["']"""
+    )
+
+    ################################
+    # Load waveform cohort
+    ################################
+
+    df = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+
+    df = df.loc[df["LOG_ID"].notna()].copy()
+    df["LOG_ID"] = df["LOG_ID"].astype(str)
+
+    grouped = df.groupby("LOG_ID", sort=False)
+    log_ids = sorted(grouped.groups)
+
+    ################################
+    # Resume previous screening
+    ################################
+
+    records = {}
+
+    if OUTPUT_CSV.exists():
+
+        previous = pd.read_csv(
+            OUTPUT_CSV,
+            dtype={"LOG_ID": str},
+            low_memory=False
+        )
+
+        if previous["LOG_ID"].duplicated().any():
+            raise ValueError("Duplicated LOG_IDs in checkpoint")
+
+        records = {
+            row["LOG_ID"]: row
+            for row in previous.to_dict("records")
+        }
+
+    pending = [
+        log_id for log_id in log_ids
+        if log_id not in records
+    ]
+
+    print(f"\nTotal LOG_IDs: {len(log_ids):,}")
+    print(f"Previously completed: {len(records):,}")
+    print(f"Pending: {len(pending):,}")
+    print(f"Target channel: {CHANNEL}")
+
+    def save_checkpoint():
+
+        temporary = OUTPUT_CSV.with_suffix(".tmp.csv")
+
+        pd.DataFrame(records.values()).to_csv(
+            temporary, index=False
+        )
+
+        os.replace(temporary, OUTPUT_CSV)
+
+    ################################
+    # Screen waveform archives
+    ################################
+
+    progress = tqdm(
+        pending,
+        desc="PPG channel availability",
+        unit="procedure"
+    )
+
+    try:
+
+        for i, log_id in enumerate(progress, start=1):
+
+            record = {
+                "LOG_ID": log_id,
+                "PLETH_archive_available": False,
+                "PLETH_intraop_available": None,
+                "PPG_availability_status": "Not_assessed",
+                "archives_screened": 0,
+                "archive_errors": 0,
+                "error": None
+            }
+
+            errors = []
+
+            try:
+
+                files = grouped.get_group(log_id)
+
+                in_values = files["IN_OR_DTTM"].dropna().unique()
+                out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+                if len(in_values) != 1 or len(out_values) != 1:
+                    raise ValueError("Inconsistent surgical timestamps")
+
+                bounds = standardise_surgical_timestamps(
+                    in_values[0],
+                    out_values[0]
+                )
+
+                in_or = bounds["IN_OR_UTC"]
+                out_or = bounds["OUT_OR_UTC"]
+
+                files = files.drop_duplicates("filepath").copy()
+
+                # Prioritise CB archives without excluding IP archives
+                files["CB_priority"] = files["filename"].str.contains(
+                    "CB-", regex=False, na=False
+                )
+
+                files = files.sort_values(
+                    ["CB_priority", "waveform_start"],
+                    ascending=[False, True]
+                )
+
+                for row in files.itertuples(index=False):
+
+                    record["archives_screened"] += 1
+
+                    try:
+
+                        filepath = str(row.filepath)
+
+                        opener = (
+                            gzip.open
+                            if filepath.endswith(".gz")
+                            else open
+                        )
+
+                        with opener(filepath, "rb") as file:
+                            content = file.read()
+
+                        if not content.strip():
+                            raise ValueError("Empty XML archive")
+
+                        matched = CHANNEL_PATTERN.search(content)
+                        has_channel = matched is not None
+
+                        del matched, content
+
+                        # Avoid waveform decoding when PLETH is absent
+                        if not has_channel:
+                            continue
+
+                        record["PLETH_archive_available"] = True
+
+                        for segment in decode_waveform_file(filepath):
+
+                            if segment["channel"] != CHANNEL:
+                                continue
+
+                            fs = float(segment["sample_rate_hz"])
+                            n_samples = len(segment["raw_values"])
+
+                            if (
+                                not np.isfinite(fs)
+                                or fs <= 0
+                                or n_samples == 0
+                            ):
+                                continue
+
+                            start = pd.Timestamp(
+                                segment["timestamp_utc"]
+                            )
+
+                            end = start + pd.Timedelta(
+                                seconds=n_samples / fs
+                            )
+
+                            if start < out_or and end > in_or:
+
+                                record["PLETH_intraop_available"] = True
+                                break
+
+                        # Availability confirmed: no further screening
+                        if record["PLETH_intraop_available"] is True:
+                            break
+
+                    except Exception as exc:
+
+                        errors.append(
+                            f"{row.filename}: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+
+                if record["PLETH_intraop_available"] is True:
+
+                    record["PPG_availability_status"] = "Available"
+
+                elif errors:
+
+                    record["PPG_availability_status"] = "Incomplete_screening"
+
+                else:
+
+                    record["PLETH_intraop_available"] = False
+                    record["PPG_availability_status"] = "Unavailable"
+
+            except Exception as exc:
+
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+                record["PPG_availability_status"] = "Processing_error"
+
+            record["archive_errors"] = len(errors)
+            record["error"] = " | ".join(errors) if errors else None
+
+            records[log_id] = record
+
+            if i % 100 == 0:
+
+                save_checkpoint()
+
+                counts = Counter(
+                    r["PPG_availability_status"]
+                    for r in records.values()
+                )
+
+                progress.set_postfix(
+                    available=counts["Available"],
+                    unavailable=counts["Unavailable"],
+                    completed=len(records)
+                )
+
+    finally:
+
+        if records:
+            save_checkpoint()
+
+    ################################
+    # Compile and export summary
+    ################################
+
+    results = pd.DataFrame(records.values())
+
+    summary = (
+        results["PPG_availability_status"]
+        .value_counts()
+        .rename_axis("PPG_status")
+        .reset_index(name="LOG_IDs")
+    )
+
+    summary["Percentage"] = (
+        summary["LOG_IDs"] / len(results) * 100
+    )
+
+    df_available = results.loc[
+        results["PPG_availability_status"].eq("Available")
+    ]
+
+    df_available.to_csv(
+        OUTPUT_DIR / "PLETH_available_LOG_IDs.csv",
+        index=False
+    )
+
+    summary.to_csv(
+        OUTPUT_DIR / "PPG_channel_summary.csv",
+        index=False
+    )
+
+    print("\nPPG channel availability:")
+    print(summary.round(3).to_string(index=False))
+
+    print(f"\nTotal LOG_IDs: {len(results):,}")
+    print(f"LOG_IDs containing PLETH: {len(df_available):,}")
+    print(f"Archives screened: {results['archives_screened'].sum():,}")
+    print(f"Archive/processing errors: {results['archive_errors'].sum():,}")
+    print(f"Output: {OUTPUT_DIR}")
+
+    return results
+
+
+
+
+def correct_ppg_fragment_timestamps_v6(df_segments):
+    """Experimental bidirectional PLETH timestamp correction."""
+    FS = 100
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    df = df_segments.copy().reset_index(drop=True)
+    df["timestamp_before_v6"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+    shifts = np.zeros(len(df), dtype=np.int8)
+
+    stats = dict.fromkeys([
+        "candidate_runs", "corrected_runs", "unbalanced_runs",
+        "ineligible_payload", "duplicate_payload", "seam_failure",
+        "forward_corrected", "backward_corrected", "corrected_fragments"
+    ], 0)
+
+    for filename, group in df.loc[df["channel"].eq("PLETH")].groupby("filename", sort=False):
+        indices = group.index.to_numpy()
+        timestamps = group["timestamp_before_v6"].astype("int64").to_numpy()
+        rates = group["sample_rate_hz"].to_numpy(dtype=float)
+        arrays = [np.asarray(raw, dtype=float) for raw in group["raw_values"]]
+        eligible = np.array([
+            fs == FS and len(raw) == FS and np.isfinite(raw).all()
+            and np.ptp(raw) > 0 and not np.isin(raw, INVALID_VALUES).any()
+            for fs, raw in zip(rates, arrays)
+        ])
+        gaps = np.diff(timestamps)
+        anomalies = np.flatnonzero((gaps == 0) | (gaps == 2 * ONE_SEC_NS))
+        if not len(anomalies):
+            continue
+
+        runs = np.split(anomalies, np.flatnonzero(np.diff(anomalies) != 1) + 1)
+        for run in runs:
+            stats["candidate_runs"] += 1
+            start, end = run[0], run[-1] + 1
+            actual = timestamps[start:end + 1] - timestamps[start]
+            expected = np.arange(end - start + 1) * ONE_SEC_NS
+            adjustment = (expected - actual) // ONE_SEC_NS
+
+            if adjustment[-1] != 0 or np.max(np.abs(adjustment)) > 1:
+                stats["unbalanced_runs"] += 1
+                continue
+            if timestamps[start] % ONE_SEC_NS != 0 or not eligible[start:end + 1].all():
+                stats["ineligible_payload"] += 1
+                continue
+            if any(np.array_equal(arrays[i], arrays[i + 1]) for i in range(start, end)):
+                stats["duplicate_payload"] += 1
+                continue
+
+            seam_pass = True
+            for i in np.flatnonzero(adjustment != 0) + start:
+                left, middle, right = arrays[i - 1:i + 2]
+                native = np.concatenate([np.abs(np.diff(x)) for x in (left, middle, right)])
+                seam_limit = max(2.0, 3.0 * np.percentile(native, 95))
+                seam_jump = max(abs(left[-1] - middle[0]), abs(middle[-1] - right[0]))
+                if seam_jump > seam_limit:
+                    seam_pass = False
+                    break
+
+            if not seam_pass:
+                stats["seam_failure"] += 1
+                continue
+
+            shifts[indices[start:end + 1]] = adjustment
+            stats["corrected_runs"] += 1
+
+    df["timestamp_shift_sec"] = shifts
+    df["timestamp_corrected"] = shifts != 0
+    df["timestamp"] = df["timestamp_before_v6"] + pd.to_timedelta(shifts, unit="s")
+
+    stats["forward_corrected"] = int(np.sum(shifts == 1))
+    stats["backward_corrected"] = int(np.sum(shifts == -1))
+    stats["corrected_fragments"] = int(np.count_nonzero(shifts))
+    return df, stats
+
+
+
+
+def validate_ppg_v6():
+    """Compare original and V6-corrected PLETH fragment timing."""
+    from waveform_decode import decode_waveform_file, standardise_surgical_timestamps
+
+    FS = 100
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    BASE_DIR = Path(WAVEFORM_VALIDATION_DIR_M)
+
+    LOG_IDS = pd.read_csv(
+        BASE_DIR
+        / "PLETH_initial_inspection"
+        / "PPG_cohort.csv",
+        dtype={"LOG_ID": str}
+    )["LOG_ID"].drop_duplicates().tolist()
+
+    OUTPUT_DIR = BASE_DIR / "PPG_V6_validation"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    df_aligned = pd.read_parquet(PARQUET_M_WAVEFORM_ALIGNED_TS)
+    records, corrections, errors = [], [], []
+
+    def union_duration(intervals):
+        if not intervals:
+            return 0.0
+        intervals = sorted(intervals)
+        start, end = intervals[0]
+        total = 0
+        for left, right in intervals[1:]:
+            if left <= end:
+                end = max(end, right)
+            else:
+                total += end - start
+                start, end = left, right
+        return (total + end - start) / ONE_SEC_NS
+
+    def assess_timing(data, in_or, out_or):
+        start_ns, end_ns = pd.Timestamp(in_or).value, pd.Timestamp(out_or).value
+        surgery_sec = (end_ns - start_ns) / ONE_SEC_NS
+        pairs = contiguous = overlaps = gaps = 0
+        recorded_intervals, eligible_intervals, run_lengths = [], [], []
+
+        for filename, group in data.groupby("filename", sort=False):
+            ts = group["timestamp"].astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+            delta = np.diff(ts)
+            native = group["native_fragment"].to_numpy(dtype=bool)
+            eligible = group["eligible_fragment"].to_numpy(dtype=bool)
+
+            inside = (ts >= start_ns) & (ts + ONE_SEC_NS <= end_ns)
+            valid_pairs = inside[:-1] & inside[1:] & native[:-1] & native[1:]
+
+            pairs += int(valid_pairs.sum())
+            contiguous += int((valid_pairs & (delta == ONE_SEC_NS)).sum())
+            overlaps += int((valid_pairs & (delta < ONE_SEC_NS)).sum())
+            gaps += int((valid_pairs & (delta > ONE_SEC_NS)).sum())
+
+            for t, is_native, is_eligible in zip(ts, native, eligible):
+                left, right = max(t, start_ns), min(t + ONE_SEC_NS, end_ns)
+                if is_native and right > left:
+                    recorded_intervals.append((left, right))
+                    if is_eligible:
+                        eligible_intervals.append((left, right))
+
+            usable = inside & eligible
+            links = usable[:-1] & usable[1:] & (delta == ONE_SEC_NS)
+            run_starts = np.r_[0, np.flatnonzero(~links) + 1]
+            lengths = np.diff(np.r_[run_starts, len(group)])
+            run_lengths.extend(lengths[usable[run_starts]])
+
+        recorded_sec = union_duration(recorded_intervals)
+        eligible_sec = union_duration(eligible_intervals)
+
+        return {
+            "fragment_pairs": pairs,
+            "contiguous_pct": 100 * contiguous / pairs if pairs else np.nan,
+            "overlap_pct": 100 * overlaps / pairs if pairs else np.nan,
+            "gap_pct": 100 * gaps / pairs if pairs else np.nan,
+            "recorded_sec": recorded_sec,
+            "recorded_coverage_pct": 100 * recorded_sec / surgery_sec,
+            "eligible_sec": eligible_sec,
+            "eligible_coverage_pct": 100 * eligible_sec / surgery_sec,
+            "continuous_runs": len(run_lengths),
+            "runs_ge_10sec": int(np.sum(np.asarray(run_lengths) >= 10)),
+            "longest_run_sec": max(run_lengths, default=0)
+        }
+
+    for log_id in tqdm(LOG_IDS, desc="ECG1 V6 validation", unit="procedure"):
+        try:
+            files = df_aligned.loc[df_aligned["LOG_ID"].eq(log_id)]
+            files = files.drop_duplicates("filepath").sort_values("waveform_start")
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            boundaries = standardise_surgical_timestamps(in_values[0], out_values[0])
+            in_or, out_or = boundaries["IN_OR_UTC"], boundaries["OUT_OR_UTC"]
+
+            segments = []
+            for row in files.itertuples(index=False):
+                for seg in decode_waveform_file(row.filepath):
+                    if seg["channel"] == "PLETH":
+                        segments.append({
+                            **seg, "filename": str(row.filepath),
+                            "timestamp": seg["timestamp_utc"]
+                        })
+
+            if not segments:
+                raise ValueError("PLETH not available")
+
+            original = pd.DataFrame(segments)
+            original["timestamp"] = pd.to_datetime(original["timestamp"], utc=True)
+
+            original["native_fragment"] = [
+                fs == FS and len(raw) == FS
+                for fs, raw in zip(original["sample_rate_hz"], original["raw_values"])
+            ]
+
+            original["eligible_fragment"] = [
+                native and np.isfinite(raw).all()
+                and np.ptp(np.asarray(raw, dtype=float)) > 0
+                and not np.isin(raw, INVALID_VALUES).any()
+                for native, raw in zip(original["native_fragment"], original["raw_values"])
+            ]
+
+            corrected, stats = correct_ppg_fragment_timestamps_v6(original)
+ 
+            payload_match = len(original) == len(corrected) and all(
+                np.array_equal(a, b, equal_nan=True)
+                for a, b in zip(original["raw_values"], corrected["raw_values"])
+            )
+
+            if not payload_match:
+                raise ValueError("Waveform payload changed during timestamp correction")
+
+            corrections.append({"LOG_ID": log_id, **stats, "payload_match": payload_match})
+
+            for method, data in [
+                ("V4_timestamp_aligned", original),
+                ("V6_bidirectional_corrected", corrected)
+            ]:
+                records.append({
+                    "LOG_ID": log_id, "method": method,
+                    **assess_timing(data, in_or, out_or)
+                })
+
+        except Exception as e:
+            errors.append({"LOG_ID": log_id, "error": str(e)})
+
+    df_results = pd.DataFrame(records)
+    df_corrections = pd.DataFrame(corrections)
+    df_errors = pd.DataFrame(errors, columns=["LOG_ID", "error"])
+
+    if not df_results.empty:
+        print("\nPPG V6 timestamp correction summary:")
+        print(df_corrections.set_index("LOG_ID").T.to_string())
+
+        print("\nPPG individual reconstruction comparison:")
+        print(df_results.round(3).to_string(index=False))
+
+        summary = df_results.groupby("method").median(numeric_only=True).T
+
+        print("\nMedian PPG reconstruction comparison:")
+        print(summary.round(3).to_string())
+
+        summary.to_csv(OUTPUT_DIR / "PPG_V6_summary.csv")
+
+    print(f"\nCompleted: {len(df_corrections)}/{len(LOG_IDS)}")
+    print(f"Errors: {len(df_errors)}")
+
+    if not df_errors.empty:
+        print(df_errors.to_string(index=False))
+
+    df_results.to_csv(OUTPUT_DIR / "PPG_V6_comparison.csv", index=False)
+    df_corrections.to_csv(OUTPUT_DIR / "PPG_V6_corrections.csv", index=False)
+    df_errors.to_csv(OUTPUT_DIR / "PPG_V6_errors.csv", index=False)
+
+    print(f"\nOutput: {OUTPUT_DIR}")
+    return df_results
+
+
+def reconstruct_ppg_blocks(df, in_or, out_or):
+    """Reconstruct uninterrupted PPG blocks without interpolation."""
+
+    FS = 100
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    df = df.loc[df["channel"].eq("PLETH")].copy()
+    df = df.reset_index(drop=True)
+
+    ts = (
+        pd.to_datetime(df["timestamp"], utc=True)
+        .astype("datetime64[ns, UTC]")
+        .astype("int64")
+        .to_numpy()
+    )
+
+    native = np.array([
+        fs == FS and len(raw) == FS
+        for fs, raw in zip(
+            df["sample_rate_hz"], df["raw_values"]
+        )
+    ], dtype=bool)
+
+    inside = (
+        (ts >= pd.Timestamp(in_or).value)
+        & (ts + ONE_SEC_NS <= pd.Timestamp(out_or).value)
+    )
+
+    indices = np.flatnonzero(native & inside)
+
+    # Exclude unresolved overlapping fragments
+    order = indices[np.argsort(ts[indices], kind="stable")]
+
+    overlap = np.diff(ts[order]) < ONE_SEC_NS
+
+    ambiguous = (
+        set(order[:-1][overlap])
+        | set(order[1:][overlap])
+    )
+
+    for filename, group in df.groupby("filename", sort=False):
+
+        parts = []
+        block_start = None
+        previous_end = None
+
+        for row in group.itertuples():
+
+            idx = row.Index
+            timestamp = ts[idx]
+
+            raw = np.asarray(row.raw_values, dtype=float)
+
+            accepted = (
+                native[idx]
+                and inside[idx]
+                and idx not in ambiguous
+                and np.isfinite(raw).all()
+                and np.ptp(raw) > 0
+                and not np.isin(raw, INVALID_VALUES).any()
+            )
+
+            if parts and (
+                not accepted or timestamp != previous_end
+            ):
+
+                yield block_start, np.concatenate(parts)
+
+                parts = []
+                block_start = None
+                previous_end = None
+
+            if not accepted:
+                continue
+
+            if block_start is None:
+                block_start = row.timestamp
+
+            parts.append(raw)
+            previous_end = timestamp + ONE_SEC_NS
+
+        if parts:
+            yield block_start, np.concatenate(parts)
+
+
+
+def assess_ppg_window(raw_values, fs=100):
+    """Experimental PPG signal quality assessment."""
+
+    from scipy.signal import detrend, periodogram, correlate
+
+    MIN_WINDOW_SEC = 5
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    MIN_BAND_POWER_RATIO = 0.65
+    MIN_AUTOCORRELATION = 0.30
+
+    raw = np.asarray(raw_values, dtype=float)
+
+    result = {
+        "SQA_pass": False,
+        "reason": None,
+        "amplitude_range": np.nan,
+        "band_power_ratio": np.nan,
+        "autocorrelation": np.nan
+    }
+
+    def reject(reason):
+        return {**result, "reason": reason}
+
+    if len(raw) < MIN_WINDOW_SEC * fs:
+        return reject("Insufficient_duration")
+
+    if not np.isfinite(raw).all():
+        return reject("Nonfinite_samples")
+
+    if np.isin(raw, INVALID_VALUES).any():
+        return reject("Digital_sentinel")
+
+    result["amplitude_range"] = np.ptp(raw)
+
+    if np.ptp(raw) == 0:
+        return reject("Flatline")
+
+    # Remove baseline trend for quality assessment only
+    signal = detrend(raw)
+
+    ################################
+    # Spectral power assessment
+    ################################
+
+    frequencies, power = periodogram(signal, fs=fs)
+
+    total_power = power.sum()
+
+    if total_power <= 0:
+        return reject("Flatline")
+
+    band_power = power[
+        (frequencies >= 0.5)
+        & (frequencies <= 8.0)
+    ].sum()
+
+    ratio = band_power / total_power
+
+    result["band_power_ratio"] = ratio
+
+    if ratio < MIN_BAND_POWER_RATIO:
+        return reject("Low_PPG_band_power")
+
+    ################################
+    # Pulse periodicity assessment
+    ################################
+
+    acf = correlate(
+        signal,
+        signal,
+        mode="full",
+        method="fft"
+    )[len(signal) - 1:]
+
+    if acf[0] <= 0:
+        return reject("Flatline")
+
+    acf = acf / acf[0]
+
+    min_lag = int(0.30 * fs)
+    max_lag = int(2.0 * fs)
+
+    autocorrelation = np.max(
+        acf[min_lag:max_lag + 1]
+    )
+
+    result["autocorrelation"] = autocorrelation
+
+    if autocorrelation < MIN_AUTOCORRELATION:
+        return reject("Low_autocorrelation")
+
+    return {
+        **result,
+        "SQA_pass": True,
+        "reason": "Pass"
+    }
+
+
+def validate_ppg_sqa():
+
+    from waveform_decode import (
+        decode_waveform_file,
+        standardise_surgical_timestamps
+    )
+
+    FS = 100
+    WINDOW_SEC = 10
+    WINDOW_SAMPLES = WINDOW_SEC * FS
+
+    BASE_DIR = Path(WAVEFORM_VALIDATION_DIR_M)
+
+    OUTPUT_DIR = BASE_DIR / "PPG_SQA_validation"
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+
+    LOG_IDS = pd.read_csv(
+        BASE_DIR
+        / "PLETH_initial_inspection"
+        / "PPG_cohort.csv",
+        dtype={"LOG_ID": str}
+    )["LOG_ID"].drop_duplicates().tolist()
+
+    df_aligned = pd.read_parquet(
+        PARQUET_M_WAVEFORM_ALIGNED_TS
+    )
+
+    df_aligned["LOG_ID"] = df_aligned["LOG_ID"].astype(str)
+
+    records = []
+    errors = []
+    window_records = []
+    plotted = set()
+
+    for log_id in tqdm(LOG_IDS, desc="PPG SQA validation"):
+
+        try:
+
+            files = df_aligned.loc[
+                df_aligned["LOG_ID"].eq(log_id)
+            ].drop_duplicates("filepath").sort_values(
+                "waveform_start"
+            )
+
+            in_values = files["IN_OR_DTTM"].dropna().unique()
+            out_values = files["OUT_OR_DTTM"].dropna().unique()
+
+            if len(in_values) != 1 or len(out_values) != 1:
+                raise ValueError("Inconsistent surgical timestamps")
+
+            bounds = standardise_surgical_timestamps(
+                in_values[0],
+                out_values[0]
+            )
+
+            in_or = bounds["IN_OR_UTC"]
+            out_or = bounds["OUT_OR_UTC"]
+
+            surgery_sec = bounds["surgery_sec"]
+
+            ################################
+            # Decode original PPG fragments
+            ################################
+
+            segments = []
+
+            for row in files.itertuples(index=False):
+
+                for seg in decode_waveform_file(row.filepath):
+
+                    if seg["channel"] == "PLETH":
+
+                        segments.append({
+                            **seg,
+                            "filename": str(row.filepath),
+                            "timestamp": seg["timestamp_utc"]
+                        })
+
+            if not segments:
+                raise ValueError("PLETH unavailable")
+
+            original = pd.DataFrame(segments)
+
+            corrected, correction_stats = (
+                correct_ppg_fragment_timestamps_v6(original)
+            )
+
+            ################################
+            # Reconstruct and assess blocks
+            ################################
+
+            reconstructed_sec = 0.0
+            sqa_sec = 0.0
+
+            total_windows = 0
+            accepted_windows = 0
+
+            amplitudes = []
+
+            for block_start, raw in reconstruct_ppg_blocks(
+                corrected, in_or, out_or
+            ):
+
+                reconstructed_sec += len(raw) / FS
+
+                for start in range(0, len(raw), WINDOW_SAMPLES):
+
+                    window = raw[start:start + WINDOW_SAMPLES]
+
+                    quality = assess_ppg_window(window, FS)
+
+                    total_windows += 1
+
+                    window_records.append({
+                        "LOG_ID": log_id,
+                        "timestamp": block_start + pd.Timedelta(
+                            seconds=start / FS
+                        ),
+                        "duration_sec": len(window) / FS,
+                        "raw_min": np.min(window),
+                        "raw_max": np.max(window),
+                        "raw_median": np.median(window),
+                        **quality
+                    })
+
+                    ################################
+                    # Export representative SQA plots
+                    ################################
+
+                    reason = quality["reason"]
+
+                    if (
+                        reason not in plotted
+                        and len(window) >= 5 * FS
+                    ):
+
+                        fig, ax = plt.subplots(figsize=(12, 4))
+
+                        ax.plot(
+                            np.arange(len(window)) / FS,
+                            window,
+                            lw=0.9
+                        )
+
+                        ax.set_title(
+                            f"PLETH | {log_id} | {reason}"
+                        )
+
+                        ax.set_xlabel("Elapsed time (s)")
+                        ax.set_ylabel("Digital samples")
+                        ax.grid(alpha=0.2)
+
+                        fig.tight_layout()
+
+                        fig.savefig(
+                            OUTPUT_DIR / f"PLETH_{reason}.png",
+                            dpi=180
+                        )
+
+                        plt.close(fig)
+
+                        plotted.add(reason)
+
+                    if not quality["SQA_pass"]:
+                        continue
+
+                    accepted_windows += 1
+                    sqa_sec += len(window) / FS
+
+                    ################################
+                    # Raw pulse amplitude variability
+                    ################################
+
+                    series = pd.Series(window)
+
+                    ac = (
+                        series.rolling(
+                            2 * FS,
+                            min_periods=2 * FS
+                        ).max()
+                        -
+                        series.rolling(
+                            2 * FS,
+                            min_periods=2 * FS
+                        ).min()
+                    ).to_numpy()
+
+                    amplitudes.extend(
+                        ac[np.isfinite(ac)]
+                    )
+
+            amplitudes = np.asarray(amplitudes)
+
+            pwav = np.nan
+
+            if len(amplitudes) and np.mean(amplitudes) > 0:
+
+                pwav = (
+                    np.std(amplitudes)
+                    / np.mean(amplitudes)
+                )
+
+            records.append({
+                "LOG_ID": log_id,
+                "surgery_sec": surgery_sec,
+                "corrected_fragments": (
+                    correction_stats["corrected_fragments"]
+                ),
+                "reconstructed_sec": reconstructed_sec,
+                "reconstructed_coverage_pct": (
+                    100 * reconstructed_sec / surgery_sec
+                ),
+                "SQA_signal_sec": sqa_sec,
+                "SQA_coverage_pct": (
+                    100 * sqa_sec / surgery_sec
+                ),
+                "total_windows": total_windows,
+                "accepted_windows": accepted_windows,
+                "SQA_pass": accepted_windows > 0,
+                "PI_mean": np.nan,
+                "PI_min": np.nan,
+                "PI_CV": np.nan,
+                "PWAV": pwav
+            })
+
+        except Exception as exc:
+
+            errors.append({
+                "LOG_ID": log_id,
+                "error": str(exc)
+            })
+
+            tqdm.write(f"Error {log_id}: {exc}")
+
+    df_results = pd.DataFrame(records)
+    df_windows = pd.DataFrame(window_records)
+
+    df_errors = pd.DataFrame(
+        errors,
+        columns=["LOG_ID", "error"]
+    )
+
+    df_results.to_csv(
+        OUTPUT_DIR / "PPG_SQA_summary.csv",
+        index=False
+    )
+
+    df_windows.to_csv(
+        OUTPUT_DIR / "PPG_SQA_windows.csv",
+        index=False
+    )
+
+    df_errors.to_csv(
+        OUTPUT_DIR / "PPG_SQA_errors.csv",
+        index=False
+    )
+
+    print("\nIndividual PPG SQA results:")
+    print(df_results.round(3).to_string(index=False))
+
+    if not df_windows.empty:
+
+        print("\nPPG SQA window classification:")
+        print(df_windows["reason"].value_counts())
+
+    if not df_results.empty:
+
+        print("\nMedian PPG coverage:")
+
+        print(df_results[[
+            "reconstructed_coverage_pct",
+            "SQA_coverage_pct"
+        ]].median().round(3))
+
+        print("\nPPG feature availability:")
+
+        print(df_results[[
+            "PI_mean", "PI_min", "PI_CV", "PWAV"
+        ]].notna().sum())
+
+    print(f"\nCompleted: {len(df_results)}/{len(LOG_IDS)}")
+    print(f"Errors: {len(df_errors)}")
+    print(f"Output: {OUTPUT_DIR}")
+
+    return df_results
+
+
 ################################
 # Main
 ################################
 if __name__ == "__main__":
-    validate_invp1_v6_random(sample_size=100)
+    validate_ecg_rpeaks()

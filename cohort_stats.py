@@ -1,4 +1,5 @@
 import pandas as pd
+import numpy as np
 from config import *
 import yaml
 
@@ -173,3 +174,315 @@ def compile_cohort_characteristics(df, cohort='MOVER'):
             )
 
     return df_cohort
+
+
+def compute_art_cohort_characteristics():
+    """Compute surgery-level ART characteristics by AKI/AKD outcome."""
+    from pathlib import Path
+    from config import CACHE_PATH, PARQUET_M_COHORT
+
+    ART_DIR = Path(CACHE_PATH) / "ART_final_v6"
+    INPUT_CSV = ART_DIR / "ART_features_final.csv"
+    OUTPUT_CSV = ART_DIR / "ART_cohort_characteristics.csv"
+
+    ART_FEATURES = {
+        "MAP_min": ("Minimum mean arterial pressure", "mmHg"),
+        "MAP_p5": ("5th percentile mean arterial pressure", "mmHg"),
+        "MAP_CV": ("Coefficient of variation of mean arterial pressure", "ratio"),
+
+        "AUT_65": ("Area under MAP threshold of 65 mmHg", "mmHg·min"),
+        "TWA_65": ("Time-weighted average MAP deficit below 65 mmHg", "mmHg"),
+        "hypo_dur_65": ("Duration of hypotension below 65 mmHg", "min"),
+        "hypo_fraction_65": ("Percentage of time below 65 mmHg", "%"),
+        "num_hypo_events_65": ("Number of hypotensive events below 65 mmHg", "count"),
+        "len_hypo_event_avg_65": ("Average duration of hypotensive events below 65 mmHg", "min"),
+
+        "AUT_55": ("Area under MAP threshold of 55 mmHg", "mmHg·min"),
+        "TWA_55": ("Time-weighted average MAP deficit below 55 mmHg", "mmHg"),
+        "hypo_dur_55": ("Duration of hypotension below 55 mmHg", "min"),
+        "hypo_fraction_55": ("Percentage of time below 55 mmHg", "%"),
+        "num_hypo_events_55": ("Number of hypotensive events below 55 mmHg", "count"),
+        "len_hypo_event_avg_55": ("Average duration of hypotensive events below 55 mmHg", "min")
+    }
+
+    OUTCOMES = {
+        "PO-AKI": "po_aki",
+        "sPO-AKI": "spo_aki",
+        "PO-AKD": "po_akd",
+        "De novo AKD": "denovo_akd"
+    }
+
+    df_cohort = pd.read_parquet(PARQUET_M_COHORT)
+    df_art = pd.read_csv(INPUT_CSV, dtype={"LOG_ID": str}, low_memory=False)
+
+    df_cohort["LOG_ID"] = df_cohort["LOG_ID"].astype("string")
+    df_art["LOG_ID"] = df_art["LOG_ID"].astype("string")
+
+    print("\nLOG_ID validation:")
+    print(f"Cohort rows: {len(df_cohort):,}")
+    print(f"Cohort unique LOG_IDs: {df_cohort['LOG_ID'].nunique():,}")
+    print(f"Cohort duplicated LOG_IDs: {df_cohort['LOG_ID'].duplicated().sum():,}")
+
+    print(f"ART rows: {len(df_art):,}")
+    print(f"ART unique LOG_IDs: {df_art['LOG_ID'].nunique():,}")
+    print(f"ART duplicated LOG_IDs: {df_art['LOG_ID'].duplicated().sum():,}")
+
+
+    if df_cohort["LOG_ID"].isna().any() or df_art["LOG_ID"].isna().any():
+        raise ValueError("Missing LOG_IDs")
+
+    # Verify outcome consistency before removing duplicated LOG_IDs
+    check_cols = list(OUTCOMES.values())
+    if "MRN" in df_cohort.columns:
+        check_cols.append("MRN")
+
+    conflicts = df_cohort.groupby("LOG_ID")[check_cols].nunique(dropna=False)
+    conflicting_ids = conflicts.index[conflicts.gt(1).any(axis=1)]
+
+    if len(conflicting_ids):
+        print(df_cohort.loc[df_cohort["LOG_ID"].isin(conflicting_ids),
+                        ["LOG_ID"] + check_cols].to_string(index=False))
+        raise ValueError(f"{len(conflicting_ids)} LOG_IDs with conflicting records")
+
+    df_cohort = df_cohort[["LOG_ID"] + check_cols].drop_duplicates().reset_index(drop=True)
+
+    if df_art["LOG_ID"].duplicated().any():
+        raise ValueError("Duplicated ART LOG_IDs")
+
+    print(f"Final unique cohort LOG_IDs: {df_cohort['LOG_ID'].nunique():,}")
+
+
+    # Retain all AKI-eligible procedures
+    df = df_cohort.merge(df_art, on="LOG_ID", how="left", validate="one_to_one", indicator=True)
+
+    print("\nART cohort merge:")
+    print(df["_merge"].value_counts().to_string())
+
+    outcome_cols = list(OUTCOMES.values())
+    if not df[outcome_cols].isin([True, False, 0, 1]).all().all():
+        raise ValueError("Missing or invalid AKI/AKD outcome flags")
+
+    flags = df[outcome_cols].astype(bool)
+    cohorts = {
+        "Overall": df,
+        "Non-AKI/AKD": df.loc[~flags.any(axis=1)],
+        **{name: df.loc[flags[column]] for name, column in OUTCOMES.items()}
+    }
+
+    records = []
+
+    for feature, (full_name, unit) in ART_FEATURES.items():
+        for cohort_name, cohort in cohorts.items():
+
+            values = pd.to_numeric(cohort[feature], errors="coerce")
+            values = values.replace([np.inf, -np.inf], np.nan).dropna()
+
+            n_total = len(cohort)
+            n = len(values)
+
+            records.append({
+                "id": len(records) + 1,
+                "feature_name": feature,
+                "full_name": full_name,
+                "category": None,
+                "domain": "hemodynamics",
+                "data_type": "continuous",
+                "unit": unit,
+                "cohort": cohort_name,
+                "n_total": n_total,
+                "n": n,
+                "missing": n_total - n,
+                "missing_rate": 100 * (n_total - n) / n_total
+                                if n_total else np.nan,
+                "mean": values.mean(),
+                "sd": values.std(),
+                "median": values.median(),
+                "q1": values.quantile(0.25),
+                "q3": values.quantile(0.75),
+                "minimum": values.min(),
+                "maximum": values.max(),
+                "count": None,
+                "percentage": None,
+                "statistical_test": None,
+                "p_value": None
+            })
+
+    df_stats = pd.DataFrame(
+        records,
+        columns=CHARACTERISTICS_COLUMNS
+    )
+
+    print("\nCohort sizes:")
+    for name, cohort in cohorts.items():
+        print(f"{name:15s}: {len(cohort):,}")
+
+    print("\nART cohort characteristics:")
+    print(df_stats.round(3).to_string(index=False))
+
+    print(f"\nTotal rows: {len(df_stats)}")
+    print(f"Total columns: {len(df_stats.columns)}")
+
+    df_stats.to_csv(OUTPUT_CSV, index=False)
+
+    print(f"\nExported: {OUTPUT_CSV}")
+
+    return df_stats
+
+
+def compute_waveform_missingness():
+    """Compute surgery-level missingness of all 24 waveform predictors."""
+
+    from pathlib import Path
+    from config import CACHE_PATH, PARQUET_M_COHORT
+
+    BASE_DIR = Path(CACHE_PATH)
+
+    ART_FEATURES = [
+        "MAP_min",
+        "MAP_p5",
+        "MAP_CV",
+        "AUT_65",
+        "TWA_65",
+        "hypo_dur_65",
+        "hypo_fraction_65",
+        "num_hypo_events_65",
+        "len_hypo_event_avg_65",
+        "AUT_55",
+        "TWA_55",
+        "hypo_dur_55",
+        "hypo_fraction_55",
+        "num_hypo_events_55",
+        "len_hypo_event_avg_55"
+    ]
+
+    ECG_FEATURES = [
+        "tachy_dur",
+        "brady_dur",
+        "TWA_tachy",
+        "TWA_brady",
+        "SDNN",
+        "RMSSD",
+        "pNN50",
+        "ectopic_density"
+    ]
+
+    PPG_FEATURES = ["PWAV"]
+
+    WAVEFORM_FILES = {
+        "ART": (
+            BASE_DIR / "ART_final_v6" / "ART_features_final.csv",
+            ART_FEATURES
+        ),
+        "ECG": (
+            BASE_DIR / "ECG_final_v6" / "ECG_features_final.csv",
+            ECG_FEATURES
+        ),
+        "PPG": (
+            BASE_DIR / "PPG_final_v6" / "PPG_features_final.csv",
+            PPG_FEATURES
+        )
+    }
+
+    ################################
+    # Load unique surgical cohort
+    ################################
+
+    df_cohort = pd.read_parquet(
+        PARQUET_M_COHORT,
+        columns=["LOG_ID"]
+    )
+
+    print(f"\nOriginal cohort rows: {len(df_cohort):,}")
+
+    df_cohort = (
+        df_cohort.dropna(subset=["LOG_ID"])
+        .drop_duplicates("LOG_ID")
+        .copy()
+    )
+
+    df_cohort["LOG_ID"] = df_cohort["LOG_ID"].astype(str)
+
+    n_total = len(df_cohort)
+
+    print(f"Unique cohort LOG_IDs: {n_total:,}")
+
+    ################################
+    # Merge waveform predictors
+    ################################
+
+    df_waveform = df_cohort.copy()
+
+    for modality, (filepath, features) in WAVEFORM_FILES.items():
+
+        df_features = pd.read_csv(
+            filepath,
+            dtype={"LOG_ID": str},
+            usecols=["LOG_ID"] + features,
+            low_memory=False
+        )
+
+        if df_features["LOG_ID"].isna().any():
+            raise ValueError(f"{modality}: Missing LOG_IDs")
+
+        if df_features["LOG_ID"].duplicated().any():
+            raise ValueError(f"{modality}: Duplicated LOG_IDs")
+
+        if not set(df_features["LOG_ID"]).issubset(df_cohort["LOG_ID"]):
+            raise ValueError(f"{modality}: LOG_IDs outside eligible cohort")
+
+        print(f"{modality} unique LOG_IDs: {len(df_features):,}")
+
+        df_waveform = df_waveform.merge(
+            df_features,
+            on="LOG_ID",
+            how="left",
+            validate="one_to_one"
+        )
+
+    ################################
+    # Compute feature missingness
+    ################################
+
+    records = []
+
+    for modality, (_, features) in WAVEFORM_FILES.items():
+
+        for feature in features:
+
+            n = int(df_waveform[feature].notna().sum())
+
+            missing = n_total - n
+
+            records.append({
+                "modality": modality,
+                "feature_name": feature,
+                "n_total": n_total,
+                "n": n,
+                "missing": missing,
+                "availability_rate": 100 * n / n_total,
+                "missing_rate": 100 * missing / n_total
+            })
+
+    df_missing = pd.DataFrame(records)
+
+    ################################
+    # Export results
+    ################################
+
+    df_waveform.to_csv(
+        BASE_DIR / "waveform_features_v6.csv",
+        index=False
+    )
+
+    df_missing.to_csv(
+        BASE_DIR / "waveform_feature_missingness.csv",
+        index=False
+    )
+
+    print("\nWaveform feature missingness:")
+    print(df_missing.round(2).to_string(index=False))
+
+    print(f"\nTotal surgeries: {n_total:,}")
+    print(f"Total waveform predictors: {len(df_missing)}")
+
+    return df_missing

@@ -2114,3 +2114,564 @@ def restrict_waveform_to_surgery(blocks, in_or, out_or):
         clipped = signal[start:end].copy()
         restricted.append({**block, 'timestamp': block_start + pd.to_timedelta(start / fs, unit='s'), 'signal': clipped, 'duration_sec': len(clipped) / fs})
     return (restricted, surgical_duration_min)
+
+
+# ECG V6: native fragments, channel-specific quality and RR detection.
+def load_ecg_segments(df_files):
+    """Decode each archive once, retaining native ECG samples and UTC timestamps."""
+    segments, errors = [], []
+    files = df_files.drop_duplicates("filepath").sort_values("waveform_start")
+    for row in files.itertuples(index=False):
+        try:
+            decoded = decode_waveform_file(row.filepath)
+            segments.extend(
+                {**seg, "filename": str(row.filepath), "timestamp": seg["timestamp_utc"]}
+                for seg in decoded if seg["channel"] in ("ECG1", "GE_ECG")
+            )
+        except Exception as exc:
+            errors.append({"filename": str(row.filepath), "error": f"{type(exc).__name__}: {exc}"})
+    if not segments:
+        return pd.DataFrame(columns=["channel", "timestamp", "filename", "raw_values", "sample_rate_hz"]), errors
+    df = pd.DataFrame(segments)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    return df, errors
+
+def correct_ecg1_fragment_timestamps_v6(df_segments):
+    """Experimental bidirectional ECG1 timestamp correction."""
+    FS = 300
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    df = df_segments.copy().reset_index(drop=True)
+    df["timestamp_before_v6"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+    shifts = np.zeros(len(df), dtype=np.int8)
+
+    stats = dict.fromkeys([
+        "candidate_runs", "corrected_runs", "unbalanced_runs",
+        "ineligible_payload", "duplicate_payload", "seam_failure",
+        "forward_corrected", "backward_corrected", "corrected_fragments"
+    ], 0)
+
+    for filename, group in df.loc[df["channel"].eq("ECG1")].groupby("filename", sort=False):
+        indices = group.index.to_numpy()
+        timestamps = group["timestamp_before_v6"].astype("int64").to_numpy()
+        rates = group["sample_rate_hz"].to_numpy(dtype=float)
+        arrays = [np.asarray(raw, dtype=float) for raw in group["raw_values"]]
+        eligible = np.array([
+            fs == FS and len(raw) == FS and np.isfinite(raw).all()
+            and np.ptp(raw) > 0 and not np.isin(raw, INVALID_VALUES).any()
+            for fs, raw in zip(rates, arrays)
+        ])
+        gaps = np.diff(timestamps)
+        anomalies = np.flatnonzero((gaps == 0) | (gaps == 2 * ONE_SEC_NS))
+        if not len(anomalies):
+            continue
+
+        runs = np.split(anomalies, np.flatnonzero(np.diff(anomalies) != 1) + 1)
+        for run in runs:
+            stats["candidate_runs"] += 1
+            start, end = run[0], run[-1] + 1
+            actual = timestamps[start:end + 1] - timestamps[start]
+            expected = np.arange(end - start + 1) * ONE_SEC_NS
+            adjustment = (expected - actual) // ONE_SEC_NS
+
+            if adjustment[-1] != 0 or np.max(np.abs(adjustment)) > 1:
+                stats["unbalanced_runs"] += 1
+                continue
+            if timestamps[start] % ONE_SEC_NS != 0 or not eligible[start:end + 1].all():
+                stats["ineligible_payload"] += 1
+                continue
+            if any(np.array_equal(arrays[i], arrays[i + 1]) for i in range(start, end)):
+                stats["duplicate_payload"] += 1
+                continue
+
+            seam_pass = True
+            for i in np.flatnonzero(adjustment != 0) + start:
+                left, middle, right = arrays[i - 1:i + 2]
+                native = np.concatenate([np.abs(np.diff(x)) for x in (left, middle, right)])
+                seam_limit = max(2.0, 3.0 * np.percentile(native, 95))
+                seam_jump = max(abs(left[-1] - middle[0]), abs(middle[-1] - right[0]))
+                if seam_jump > seam_limit:
+                    seam_pass = False
+                    break
+
+            if not seam_pass:
+                stats["seam_failure"] += 1
+                continue
+
+            shifts[indices[start:end + 1]] = adjustment
+            stats["corrected_runs"] += 1
+
+    df["timestamp_shift_sec"] = shifts
+    df["timestamp_corrected"] = shifts != 0
+    df["timestamp"] = df["timestamp_before_v6"] + pd.to_timedelta(shifts, unit="s")
+
+    stats["forward_corrected"] = int(np.sum(shifts == 1))
+    stats["backward_corrected"] = int(np.sum(shifts == -1))
+    stats["corrected_fragments"] = int(np.count_nonzero(shifts))
+    return df, stats
+
+def assess_ecg_fragment(raw_values, sample_rate_hz, channel):
+    """Initial fragment-level ECG signal quality assessment."""
+    EXPECTED_FS = {"ECG1": 300, "GE_ECG": 180}
+    INVALID_VALUES = [-32768, -32767, 32767]
+    SATURATION_VALUES = {"ECG1": [-32768, 32767], "GE_ECG": [-2048, 2047]}
+
+    MAX_SATURATION_FRACTION = 0.05
+    MAX_NYQUIST_POWER = 0.50
+    MAX_HIGH_FREQ_POWER = 0.65
+    HIGH_FREQ_HZ = 45
+
+    raw = np.asarray(raw_values, dtype=float)
+    fs = EXPECTED_FS.get(channel)
+
+    result = {
+        "SQA_pass": False, "reason": None,
+        "amplitude_range": np.nan,
+        "saturation_pct": np.nan,
+        "nyquist_power_pct": np.nan,
+        "high_freq_power_pct": np.nan
+    }
+
+    def reject(reason):
+        return {**result, "reason": reason}
+
+    if fs is None or sample_rate_hz != fs:
+        return reject("Invalid_sampling_rate")
+    if len(raw) != fs:
+        return reject("Non_native_fragment")
+    if not np.isfinite(raw).all():
+        return reject("Nonfinite_samples")
+    if np.isin(raw, INVALID_VALUES).any():
+        return reject("Digital_sentinel")
+
+    result["amplitude_range"] = np.ptp(raw)
+    if result["amplitude_range"] == 0:
+        return reject("Flatline")
+
+    saturation = np.mean(np.isin(raw, SATURATION_VALUES[channel]))
+    result["saturation_pct"] = 100 * saturation
+    if saturation >= MAX_SATURATION_FRACTION:
+        return reject("Suspected_saturation")
+
+    signal = raw - np.mean(raw)
+    frequencies = np.fft.rfftfreq(len(signal), d=1 / fs)
+    power = np.abs(np.fft.rfft(signal)) ** 2
+
+    # Correct one-sided spectral power weighting
+    power[1:-1] *= 2
+    total_power = power.sum()
+
+    if total_power <= 0:
+        return reject("Flatline")
+
+    nyquist_power = power[-1] / total_power
+    high_freq_power = power[frequencies >= HIGH_FREQ_HZ].sum() / total_power
+
+    result["nyquist_power_pct"] = 100 * nyquist_power
+    result["high_freq_power_pct"] = 100 * high_freq_power
+
+    if nyquist_power >= MAX_NYQUIST_POWER:
+        return reject("Alternating_sample_artifact")
+    if high_freq_power >= MAX_HIGH_FREQ_POWER:
+        return reject("High_frequency_noise")
+
+    return {**result, "SQA_pass": True, "reason": "Pass"}
+
+def reconstruct_ecg_blocks(df, fs, in_or, out_or):
+    """Keep only uninterrupted, non-overlapping SQA-passing fragments."""
+    ONE_SEC_NS = 1_000_000_000
+    df = df.reset_index(drop=True)
+    ts = df["timestamp"].astype("datetime64[ns, UTC]").astype("int64").to_numpy()
+
+    native = np.array([
+        rate == fs and len(raw) == fs
+        for rate, raw in zip(df["sample_rate_hz"], df["raw_values"])
+    ])
+
+    inside = (ts >= pd.Timestamp(in_or).value) & (ts + ONE_SEC_NS <= pd.Timestamp(out_or).value)
+    indices = np.flatnonzero(native & inside)
+
+    # Exclude unresolved overlapping native fragments
+    order = indices[np.argsort(ts[indices], kind="stable")]
+    overlap = np.diff(ts[order]) < ONE_SEC_NS
+    ambiguous = set(order[:-1][overlap]) | set(order[1:][overlap])
+
+    for filename, group in df.groupby("filename", sort=False):
+        parts, block_start, previous_end = [], None, None
+
+        for row in group.itertuples():
+            idx = row.Index
+            timestamp = ts[idx]
+
+            accepted = (
+                native[idx] and inside[idx] and idx not in ambiguous
+                and assess_ecg_fragment(row.raw_values, fs, row.channel)["SQA_pass"]
+            )
+
+            if parts and (not accepted or timestamp != previous_end):
+                yield block_start, np.concatenate(parts)
+                parts, block_start, previous_end = [], None, None
+
+            if not accepted:
+                continue
+
+            if block_start is None:
+                block_start = row.timestamp
+
+            parts.append(np.asarray(row.raw_values, dtype=float))
+            previous_end = timestamp + ONE_SEC_NS
+
+        if parts:
+            yield block_start, np.concatenate(parts)
+
+def detect_ecg_rpeaks(signal, fs):
+    """Experimental QRS detection using bandpass filtering and adaptive thresholds."""
+    from scipy.signal import butter, sosfiltfilt, find_peaks
+
+    signal = np.asarray(signal, dtype=float)
+
+    if len(signal) < fs or not np.isfinite(signal).all() or np.ptp(signal) == 0:
+        return np.array([], dtype=int)
+
+    sos = butter(3, [5, 25], btype="bandpass", fs=fs, output="sos")
+    filtered = sosfiltfilt(sos, signal)
+
+    # QRS energy envelope
+    width = max(1, int(0.08 * fs))
+    energy = np.convolve(filtered ** 2, np.ones(width) / width, mode="same")
+
+    # Adaptive detection in local 10-second windows
+    window = int(10 * fs)
+    context = int(0.35 * fs)
+    candidates = []
+
+    for start in range(0, len(signal), window):
+        end = min(start + window, len(signal))
+        left, right = max(0, start - context), min(len(signal), end + context)
+        local = energy[left:right]
+
+        median = np.median(local)
+        mad = np.median(np.abs(local - median))
+        p95 = np.percentile(local, 95)
+
+        if p95 <= 0:
+            continue
+
+        height = max(median + 3 * mad, 0.12 * p95)
+        prominence = max(3 * mad, 0.08 * p95)
+
+        peaks, _ = find_peaks(local, height=height, prominence=prominence, distance=int(0.25 * fs))
+        peaks = peaks + left
+        candidates.extend(peaks[(peaks >= start) & (peaks < end)])
+
+    # Refine QRS candidates using the filtered signal
+    radius = int(0.08 * fs)
+    edge = int(0.10 * fs)
+    rpeaks = []
+
+    for peak in sorted(candidates):
+        left, right = max(0, peak - radius), min(len(signal), peak + radius + 1)
+        refined = left + np.argmax(np.abs(filtered[left:right]))
+
+        if refined < edge or refined >= len(signal) - edge:
+            continue
+
+        if rpeaks and refined - rpeaks[-1] < int(0.25 * fs):
+            if abs(filtered[refined]) > abs(filtered[rpeaks[-1]]):
+                rpeaks[-1] = refined
+        else:
+            rpeaks.append(refined)
+
+    return np.asarray(rpeaks, dtype=int)
+
+
+def validate_ecg_rr_intervals(rpeaks, fs):
+    """Assess candidate RR intervals within one continuous ECG block."""
+    RR_MIN_SEC = 0.30
+    RR_MAX_SEC = 2.00
+    MAX_RELATIVE_CHANGE = 0.30
+
+    rpeaks = np.asarray(rpeaks, dtype=int)
+    rr = np.diff(rpeaks) / fs
+
+    df = pd.DataFrame({
+        "start_sample": rpeaks[:-1],
+        "end_sample": rpeaks[1:],
+        "RR_sec": rr
+    })
+
+    df["HR_bpm"] = np.divide(60, rr, out=np.full(len(rr), np.nan), where=rr > 0)
+    df["RR_valid"] = df["RR_sec"].between(RR_MIN_SEC, RR_MAX_SEC)
+    df["RR_local_median"] = df["RR_sec"].where(df["RR_valid"]).rolling(5, center=True, min_periods=3).median()
+    df["RR_relative_change"] = abs(df["RR_sec"] - df["RR_local_median"]) / df["RR_local_median"]
+    df["RR_suspect"] = df["RR_valid"] & df["RR_relative_change"].gt(MAX_RELATIVE_CHANGE)
+
+    df["reason"] = np.select(
+        [df["RR_sec"] < RR_MIN_SEC, df["RR_sec"] > RR_MAX_SEC, df["RR_suspect"]],
+        ["RR_too_short", "RR_too_long", "Local_RR_deviation"],
+        default="Pass"
+    )
+
+    return df
+
+def correct_ppg_fragment_timestamps_v6(df_segments):
+    """Experimental bidirectional PLETH timestamp correction."""
+    FS = 100
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    df = df_segments.copy().reset_index(drop=True)
+    df["timestamp_before_v6"] = pd.to_datetime(df["timestamp"], utc=True).astype("datetime64[ns, UTC]")
+    shifts = np.zeros(len(df), dtype=np.int8)
+
+    stats = dict.fromkeys([
+        "candidate_runs", "corrected_runs", "unbalanced_runs",
+        "ineligible_payload", "duplicate_payload", "seam_failure",
+        "forward_corrected", "backward_corrected", "corrected_fragments"
+    ], 0)
+
+    for filename, group in df.loc[df["channel"].eq("PLETH")].groupby("filename", sort=False):
+        indices = group.index.to_numpy()
+        timestamps = group["timestamp_before_v6"].astype("int64").to_numpy()
+        rates = group["sample_rate_hz"].to_numpy(dtype=float)
+        arrays = [np.asarray(raw, dtype=float) for raw in group["raw_values"]]
+        eligible = np.array([
+            fs == FS and len(raw) == FS and np.isfinite(raw).all()
+            and np.ptp(raw) > 0 and not np.isin(raw, INVALID_VALUES).any()
+            for fs, raw in zip(rates, arrays)
+        ])
+        gaps = np.diff(timestamps)
+        anomalies = np.flatnonzero((gaps == 0) | (gaps == 2 * ONE_SEC_NS))
+        if not len(anomalies):
+            continue
+
+        runs = np.split(anomalies, np.flatnonzero(np.diff(anomalies) != 1) + 1)
+        for run in runs:
+            stats["candidate_runs"] += 1
+            start, end = run[0], run[-1] + 1
+            actual = timestamps[start:end + 1] - timestamps[start]
+            expected = np.arange(end - start + 1) * ONE_SEC_NS
+            adjustment = (expected - actual) // ONE_SEC_NS
+
+            if adjustment[-1] != 0 or np.max(np.abs(adjustment)) > 1:
+                stats["unbalanced_runs"] += 1
+                continue
+            if timestamps[start] % ONE_SEC_NS != 0 or not eligible[start:end + 1].all():
+                stats["ineligible_payload"] += 1
+                continue
+            if any(np.array_equal(arrays[i], arrays[i + 1]) for i in range(start, end)):
+                stats["duplicate_payload"] += 1
+                continue
+
+            seam_pass = True
+            for i in np.flatnonzero(adjustment != 0) + start:
+                left, middle, right = arrays[i - 1:i + 2]
+                native = np.concatenate([np.abs(np.diff(x)) for x in (left, middle, right)])
+                seam_limit = max(2.0, 3.0 * np.percentile(native, 95))
+                seam_jump = max(abs(left[-1] - middle[0]), abs(middle[-1] - right[0]))
+                if seam_jump > seam_limit:
+                    seam_pass = False
+                    break
+
+            if not seam_pass:
+                stats["seam_failure"] += 1
+                continue
+
+            shifts[indices[start:end + 1]] = adjustment
+            stats["corrected_runs"] += 1
+
+    df["timestamp_shift_sec"] = shifts
+    df["timestamp_corrected"] = shifts != 0
+    df["timestamp"] = df["timestamp_before_v6"] + pd.to_timedelta(shifts, unit="s")
+
+    stats["forward_corrected"] = int(np.sum(shifts == 1))
+    stats["backward_corrected"] = int(np.sum(shifts == -1))
+    stats["corrected_fragments"] = int(np.count_nonzero(shifts))
+    return df, stats
+
+
+def reconstruct_ppg_blocks(df, in_or, out_or):
+    """Reconstruct uninterrupted PPG blocks without interpolation."""
+
+    FS = 100
+    ONE_SEC_NS = 1_000_000_000
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    df = df.loc[df["channel"].eq("PLETH")].copy()
+    df = df.reset_index(drop=True)
+
+    ts = (
+        pd.to_datetime(df["timestamp"], utc=True)
+        .astype("datetime64[ns, UTC]")
+        .astype("int64")
+        .to_numpy()
+    )
+
+    native = np.array([
+        fs == FS and len(raw) == FS
+        for fs, raw in zip(
+            df["sample_rate_hz"], df["raw_values"]
+        )
+    ], dtype=bool)
+
+    inside = (
+        (ts >= pd.Timestamp(in_or).value)
+        & (ts + ONE_SEC_NS <= pd.Timestamp(out_or).value)
+    )
+
+    indices = np.flatnonzero(native & inside)
+
+    # Exclude unresolved overlapping fragments
+    order = indices[np.argsort(ts[indices], kind="stable")]
+
+    overlap = np.diff(ts[order]) < ONE_SEC_NS
+
+    ambiguous = (
+        set(order[:-1][overlap])
+        | set(order[1:][overlap])
+    )
+
+    for filename, group in df.groupby("filename", sort=False):
+
+        parts = []
+        block_start = None
+        previous_end = None
+
+        for row in group.itertuples():
+
+            idx = row.Index
+            timestamp = ts[idx]
+
+            raw = np.asarray(row.raw_values, dtype=float)
+
+            accepted = (
+                native[idx]
+                and inside[idx]
+                and idx not in ambiguous
+                and np.isfinite(raw).all()
+                and np.ptp(raw) > 0
+                and not np.isin(raw, INVALID_VALUES).any()
+            )
+
+            if parts and (
+                not accepted or timestamp != previous_end
+            ):
+
+                yield block_start, np.concatenate(parts)
+
+                parts = []
+                block_start = None
+                previous_end = None
+
+            if not accepted:
+                continue
+
+            if block_start is None:
+                block_start = row.timestamp
+
+            parts.append(raw)
+            previous_end = timestamp + ONE_SEC_NS
+
+        if parts:
+            yield block_start, np.concatenate(parts)
+
+
+
+def assess_ppg_window(raw_values, fs=100):
+    """Experimental PPG signal quality assessment."""
+
+    from scipy.signal import detrend, periodogram, correlate
+
+    MIN_WINDOW_SEC = 5
+    INVALID_VALUES = [-32768, -32767, 32767]
+
+    MIN_BAND_POWER_RATIO = 0.65
+    MIN_AUTOCORRELATION = 0.30
+
+    raw = np.asarray(raw_values, dtype=float)
+
+    result = {
+        "SQA_pass": False,
+        "reason": None,
+        "amplitude_range": np.nan,
+        "band_power_ratio": np.nan,
+        "autocorrelation": np.nan
+    }
+
+    def reject(reason):
+        return {**result, "reason": reason}
+
+    if len(raw) < MIN_WINDOW_SEC * fs:
+        return reject("Insufficient_duration")
+
+    if not np.isfinite(raw).all():
+        return reject("Nonfinite_samples")
+
+    if np.isin(raw, INVALID_VALUES).any():
+        return reject("Digital_sentinel")
+
+    result["amplitude_range"] = np.ptp(raw)
+
+    if np.ptp(raw) == 0:
+        return reject("Flatline")
+
+    # Remove baseline trend for quality assessment only
+    signal = detrend(raw)
+
+    ################################
+    # Spectral power assessment
+    ################################
+
+    frequencies, power = periodogram(signal, fs=fs)
+
+    total_power = power.sum()
+
+    if total_power <= 0:
+        return reject("Flatline")
+
+    band_power = power[
+        (frequencies >= 0.5)
+        & (frequencies <= 8.0)
+    ].sum()
+
+    ratio = band_power / total_power
+
+    result["band_power_ratio"] = ratio
+
+    if ratio < MIN_BAND_POWER_RATIO:
+        return reject("Low_PPG_band_power")
+
+    ################################
+    # Pulse periodicity assessment
+    ################################
+
+    acf = correlate(
+        signal,
+        signal,
+        mode="full",
+        method="fft"
+    )[len(signal) - 1:]
+
+    if acf[0] <= 0:
+        return reject("Flatline")
+
+    acf = acf / acf[0]
+
+    min_lag = int(0.30 * fs)
+    max_lag = int(2.0 * fs)
+
+    autocorrelation = np.max(
+        acf[min_lag:max_lag + 1]
+    )
+
+    result["autocorrelation"] = autocorrelation
+
+    if autocorrelation < MIN_AUTOCORRELATION:
+        return reject("Low_autocorrelation")
+
+    return {
+        **result,
+        "SQA_pass": True,
+        "reason": "Pass"
+    }
