@@ -718,37 +718,52 @@ def consolidate_mover_features():
             temp.unlink(missing_ok=True)
 
     ################################
-    # Final summary
+    # Predictor missingness
     ################################
-
-    print("\nConsolidated MOVER dataset:")
-    print(df_preprocessed.head().to_string(index=False))
-
-    print(
-        f"\nPatients: "
-        f"{df_preprocessed['MRN'].nunique():,}"
-    )
-
-    print(
-        f"Surgeries: "
-        f"{df_preprocessed['LOG_ID'].nunique():,}"
-    )
-
-    print(f"Predictors: {len(predictor_columns):,}")
-    print(f"Columns: {df_preprocessed.shape[1]:,}")
-
-    print("\nOutcome counts (surgery level):")
-    print(
-        df_preprocessed[OUTCOME_COLUMNS]
-        .sum()
-        .to_string()
-    )
 
     print("\nPredictor missingness (%):")
     print(missingness.to_string(index=False))
 
+    ################################
+    # Export confirmation
+    ################################
+
     for _, path, _ in outputs:
         print(f"\nExported: {path}")
+
+    ################################
+    # Final dataset summary
+    ################################
+
+    df_feature_summary = pd.DataFrame([
+        {
+            "domain": domain,
+            "n_features": len(features)
+        }
+        for domain, features in domains.items()
+    ])
+
+    print("\n" + "=" * 70)
+    print("CONSOLIDATED MOVER DATASET")
+    print("=" * 70)
+
+    print(f"\nShape: {df_preprocessed.shape}")
+    print(f"Patients: {df_preprocessed['MRN'].nunique():,}")
+    print(f"Surgeries: {df_preprocessed['LOG_ID'].nunique():,}")
+    print(f"Duplicated LOG_IDs: {df_preprocessed['LOG_ID'].duplicated().sum():,}")
+
+    print("\nFeature summary:")
+    print(df_feature_summary.to_string(index=False))
+
+    print(f"\nTotal features: {len(predictor_columns):,}")
+    print(f"Outcome labels: {len(OUTCOME_COLUMNS)}")
+    print(f"Identifiers: {len(ID_COLUMNS)}")
+    print(f"Total columns: {df_preprocessed.shape[1]:,}")
+
+    print("\nOutcome counts (surgery level):")
+    print(df_preprocessed[OUTCOME_COLUMNS].sum().to_string())
+
+    print("=" * 70)
 
     return df_preprocessed
 
