@@ -318,6 +318,7 @@ def consolidate_mover_features():
         PARQUET_M_MEDICATIONS_FEATURES,
         PARQUET_M_LAB_FEATURES,
         CSV_M_WAVEFORM_FEATURES,
+        PARQUET_M_HEMO_PERIOP_FEATURES,
         PARQUET_M_PREPROCESSED,
         CSV_M_PREPROCESSED
     )
@@ -563,11 +564,47 @@ def consolidate_mover_features():
     print(df_preprocessed.head().to_string(index=False))
     print(f"Shape: {df_preprocessed.shape}")
 
+
     ################################
-    # Numerical haemodynamic features
+    # Consolidate numerical haemodynamic features
     ################################
 
-    # To be implemented later.
+    hemo_features = [
+        f"{phase}_{feature}_{stat}"
+        for phase in ["preop", "intraop", "postop"]
+        for feature in ["sbp", "dbp", "map", "hr", "pulse_rate", "spo2"]
+        for stat in ["mean", "min", "max"]
+    ]
+
+    df_hemo_features = validate_source(
+        read_table(
+            PARQUET_M_HEMO_PERIOP_FEATURES,
+            "Numerical haemodynamics"
+        ),
+        df_preprocessed,
+        "Numerical haemodynamics",
+        ID_COLUMNS,
+        hemo_features
+    )
+
+    numeric_clean(
+        df_hemo_features,
+        hemo_features,
+        "Numerical haemodynamics"
+    )
+
+    df_preprocessed = merge_features(
+        df_preprocessed,
+        df_hemo_features,
+        "Numerical haemodynamics",
+        ID_COLUMNS
+    )
+
+    domains["hemodynamics"] = hemo_features
+
+    print("\nAfter merging numerical haemodynamic features:")
+    print(df_preprocessed.head().to_string(index=False))
+    print(f"Shape: {df_preprocessed.shape}")
 
     ################################
     # Arrange final dataset columns
