@@ -255,3 +255,38 @@ HPHC_CREA_COLUMN_MAP = {
     'varde': 'OBSERVATION_VALUE',
     'enhet': 'MEASUREMENT_UNITS'
 }
+
+
+###############################################################################
+# MOVER model development
+###############################################################################
+
+RANDOM_STATE = 42
+
+TRAIN_RATIO = 0.80
+VAL_RATIO = 0.05
+TEST_RATIO = 0.15
+
+N_SPLITS = 3
+
+TARGET_COLUMN = "po_aki"
+GROUP_COLUMN = "MRN"
+
+ID_COLUMNS = ["MRN", "LOG_ID"]
+
+OUTCOME_COLUMNS = [
+    "po_aki",
+    "spo_aki",
+    "po_akd",
+    "denovo_akd"
+]
+
+###############################################################################
+# MOVER dataset splitting
+###############################################################################
+
+CSV_M_SPLIT = os.path.join(CACHE_PATH, "mover_split.csv")
+
+PARQUET_M_TRAIN = os.path.join(CACHE_PATH, "mover_train.parquet")
+PARQUET_M_VAL = os.path.join(CACHE_PATH, "mover_val.parquet")
+PARQUET_M_TEST = os.path.join(CACHE_PATH, "mover_test.parquet")
