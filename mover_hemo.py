@@ -2309,3 +2309,123 @@ def summarise_hemo_features():
     print(df_summary.to_string())
 
     return df_summary
+
+
+def extract_hemo_periop_features(df_cohort, batch_size=500_000):
+    """Extract numerical haemodynamic summaries across perioperative phases."""
+
+    FEATURES = ["sbp", "dbp", "map", "hr", "pulse_rate", "spo2"]
+    PHASES = ["preop", "intraop", "postop"]
+    STATS = ["mean", "min", "max"]
+
+    cohort = df_cohort[["MRN", "LOG_ID"]].drop_duplicates().copy()
+
+    assert cohort["LOG_ID"].is_unique
+
+    results = []
+
+    parquet = pq.ParquetFile(PARQUET_M_HEMO_ALIGNED)
+
+    for batch in tqdm(
+        parquet.iter_batches(
+            batch_size=batch_size,
+            columns=[
+                "MRN", "LOG_ID",
+                "feature", "phase", "value"
+            ]
+        ),
+        desc="Extracting perioperative haemodynamics",
+        total=int(np.ceil(
+            parquet.metadata.num_rows / batch_size
+        )),
+        unit="batch"
+    ):
+
+        df = batch.to_pandas()
+
+        df["feature"] = (
+            df["feature"].str.strip().str.lower()
+        )
+
+        df["value"] = pd.to_numeric(
+            df["value"],
+            errors="coerce"
+        )
+
+        df = df.loc[
+            df["feature"].isin(FEATURES)
+            & df["phase"].isin(PHASES)
+            & np.isfinite(df["value"])
+        ]
+
+        summary = (
+            df.groupby(
+                ["MRN", "LOG_ID", "phase", "feature"]
+            )["value"]
+            .agg(["sum", "count", "min", "max"])
+            .reset_index()
+        )
+
+        results.append(summary)
+
+    if not results:
+        raise ValueError("No haemodynamic measurements found")
+
+    ################################
+    # Consolidate batch statistics
+    ################################
+
+    df_summary = (
+        pd.concat(results, ignore_index=True)
+        .groupby(
+            ["MRN", "LOG_ID", "phase", "feature"],
+            as_index=False
+        )
+        .agg(
+            sum=("sum", "sum"),
+            count=("count", "sum"),
+            min=("min", "min"),
+            max=("max", "max")
+        )
+    )
+
+    df_summary["mean"] = (df_summary["sum"] / df_summary["count"])
+
+    ################################
+    # Convert to surgery-level features
+    ################################
+
+    df_hemo_features = df_summary.pivot(
+        index=["MRN", "LOG_ID"],
+        columns=["phase", "feature"],
+        values=STATS
+    )
+
+    df_hemo_features.columns = [
+        f"{phase}_{feature}_{stat}"
+        for stat, phase, feature
+        in df_hemo_features.columns
+    ]
+
+    feature_columns = [
+        f"{phase}_{feature}_{stat}"
+        for phase in PHASES
+        for feature in FEATURES
+        for stat in STATS
+    ]
+
+    df_hemo_features = (
+        df_hemo_features
+        .reindex(columns=feature_columns)
+        .reset_index()
+    )
+
+    # Retain all eligible surgeries
+    df_hemo_features = cohort.merge(
+        df_hemo_features,
+        on=["MRN", "LOG_ID"],
+        how="left",
+        validate="one_to_one"
+    )
+
+    return df_hemo_features

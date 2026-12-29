@@ -129,6 +129,7 @@ PARQUET_M_WAVEFORM_MAPPING = os.path.join(CACHE_PATH, "mover_waveform_mapping.pa
 PARQUET_M_WAVEFORM_ALIGNED_TS = os.path.join(CACHE_PATH, "mover_waveform_aligned_ts.parquet")
 PARQUET_M_WAVEFORM_RAW = os.path.join(CACHE_PATH, "mover_waveform_raw.parquet")
 PARQUET_M_WAVE_FEATURES = os.path.join(CACHE_PATH, "mover_wave_features.parquet")
+PARQUET_M_HEMO_PERIOP_FEATURES = os.path.join(CACHE_PATH, "mover_hemo_periop_features.parquet")
 
 CSV_M_COHORT = os.path.join(CACHE_PATH, "mover_cohort.csv")
 CSV_M_COMORBIDITIES = os.path.join(CACHE_PATH, "mover_comorbidities.csv")
@@ -145,6 +146,9 @@ CSV_M_WAVEFORM_ERRORS = os.path.join(CACHE_PATH, "mover_waveform_errors.csv")
 CSV_M_WAVE_FEATURE_ERRORS = os.path.join(CACHE_PATH, "mover_wave_feature_errors.csv")
 CSV_M_HEMO_SUMMARY = os.path.join(CACHE_PATH, "mover_hemo_summary.csv")
 CSV_M_ART_CHANNEL_SELECTION = os.path.join(WAVEFORM_VALIDATION_DIR_M, "ART_channel_selection","ART_channel_selection.csv")
+CSV_M_HEMO_PERIOP_FEATURES = os.path.join(CACHE_PATH, "mover_hemo_periop_features.csv")
+
+
 
 # Consolidated dataset
 PARQUET_M_PREPROCESSED = os.path.join(CACHE_PATH, "mover_preprocessed.parquet")

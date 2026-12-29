@@ -36,11 +36,11 @@ RUN_AKI_CLASSIFICATION = False
 RUN_COMORBIDITY = False
 RUN_SURGERY = False
 RUN_MEDICATIONS = False
-RUN_LABORATORY = True
+RUN_LABORATORY = False
 RUN_HEMO = False
 RUN_WAVEFORM_EXPLORE = False
 RUN_WAVEFORM = False
-RUN_HEMO_NUM_FEATURES = False
+RUN_HEMO_NUM_FEATURES = True
 RUN_HEMO_CONSOLIDATION = False
 RUN_HEMO_SUMMARY = False
 
@@ -1595,53 +1595,31 @@ if RUN_WAVEFORM:
 
 if RUN_HEMO_NUM_FEATURES:
 
-    df_hemo_num_features = (
-        extract_hemo_numerical_features(force=True)
-    )
+    df_cohort = pd.read_parquet(PARQUET_M_COHORT)
 
-    print("\nNumerical haemodynamic feature dataset:")
+    df_hemo_features = extract_hemo_periop_features(df_cohort)
+
+    print("\nNumerical haemodynamic feature DataFrame:")
+    print(df_hemo_features.head().to_string(index=False))
+
+    print(f"\nShape: {df_hemo_features.shape}")
+    print(f"Patients: {df_hemo_features['MRN'].nunique():,}")
+    print(f"Surgeries: {df_hemo_features['LOG_ID'].nunique():,}")
+
+    print("\nFeature missingness (%):")
 
     print(
-        df_hemo_num_features.head()
-        .T
+        df_hemo_features
+        .drop(columns=["MRN", "LOG_ID"])
+        .isna()
+        .mean()
+        .mul(100)
+        .round(2)
         .to_string()
     )
 
-
-if RUN_HEMO_CONSOLIDATION:
-
-    df_cohort = pd.read_parquet(PARQUET_M_COHORT)
-    df_hemo_features = consolidate_hemo_features(df_cohort)
-
-
-if RUN_HEMO_SUMMARY:
-
-    df_hemo_summary = summarise_hemo_features()
-    df_hemo_summary.to_csv(CSV_M_HEMO_SUMMARY)
-
-
-df_waveform_aligned = pd.read_parquet(
-    PARQUET_M_WAVEFORM_ALIGNED_TS
-)
-
-selected_ids = [
-    "5d10455fa2f30feb",
-    "33604777b94a49f4",
-    "729126afa36eb32e",
-    "823dc73c705f084d",
-    "2f0090c47da34608"
-]
-
-for log_id in selected_ids:
-
-    plot_raw_waveform_samples(
-        df_waveform_aligned,
-        log_id,
-        n_files=3,
-        duration_sec=30
-    )
-
-
+    df_hemo_features.to_parquet(PARQUET_M_HEMO_PERIOP_FEATURES, index=False)
+    df_hemo_features.to_csv(CSV_M_HEMO_PERIOP_FEATURES, index=False)
 
 
 
