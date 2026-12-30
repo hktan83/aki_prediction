@@ -31,8 +31,8 @@ from CSV_WAVES_FEATURES_HPHC import (
 )
 
 # Execution control
-RUN_COHORT_PREP = False
-RUN_AKI_CLASSIFICATION = False
+RUN_COHORT_PREP = True
+RUN_AKI_CLASSIFICATION = True
 RUN_COMORBIDITY = False
 RUN_SURGERY = False
 RUN_MEDICATIONS = False
@@ -40,11 +40,11 @@ RUN_LABORATORY = False
 RUN_HEMO = False
 RUN_WAVEFORM_EXPLORE = False
 RUN_WAVEFORM = False
-RUN_HEMO_NUM_FEATURES = True
+RUN_HEMO_NUM_FEATURES = False
 RUN_HEMO_CONSOLIDATION = False
 RUN_HEMO_SUMMARY = False
 
-# Proposed to change AKi stage 1 criteria increase of creatinine >= 0.3 within 48 hours from post-op to 
+# Proposed to change AKI stage 1 criteria increase of creatinine >= 0.3 within 48 hours from post-op to 
 ABSOLUTE_SCR_MODE = 'postop_rolling_48h'
 
 
@@ -143,6 +143,25 @@ def convert_to_int(df, column):
         return df[column].astype('Int64')
     return df[column]
 
+
+# Convert sex to binary representation
+def convert_sex_to_binary(sex):
+    """Encode Female as 0 and Male as 1."""
+
+    sex = sex.astype("string").str.strip().str.lower()
+
+    mapping = {
+        "female": 0,
+        "male": 1
+    }
+
+    if (sex.notna() & ~sex.isin(mapping)).any():
+        raise ValueError("Unexpected SEX categories")
+
+    return sex.map(mapping).astype("Int8")
+
+
+
 # ==============================================================
 # Processing
 # Load information csv file for tabular data exploration
@@ -222,10 +241,10 @@ if RUN_COHORT_PREP:
     df_formatted = df.copy()
 
     unit_conversions = load_unit_conversions(YAML_UNIT_CONVERSIONS)
+    df_formatted["SEX"] = convert_sex_to_binary(df_formatted["SEX"])
     df_formatted["HEIGHT"] = df["HEIGHT"].apply(convert_height_to_m, unit_conversions=unit_conversions)
     df_formatted["WEIGHT"] = df["WEIGHT"].apply(convert_weight_to_kg,unit_conversions=unit_conversions)
     df_formatted["BMI"] = compute_BMI(df_formatted["WEIGHT"], df_formatted["HEIGHT"])
-
 
     ################################
     ##  Length of Stay (LOS).     ##
@@ -643,6 +662,37 @@ if RUN_SURGERY:
             how="left",
             validate="one_to_one"
         )
+    )
+
+
+    ################################
+    # Previous surgical history
+    ################################
+
+    df_prior_surgeries = extract_prior_surgeries()
+
+    df_surgery_features = df_surgery_features.merge(
+        df_prior_surgeries,
+        on=["MRN", "LOG_ID"],
+        how="left",
+        validate="one_to_one"
+    )
+
+    print("\nSurgical feature DataFrame:")
+    print(
+        df_surgery_features.head()
+        .to_string(index=False)
+    )
+
+    print(f"\nShape: {df_surgery_features.shape}")
+
+    print("\nPrevious surgery count distribution:")
+
+    print(
+        df_surgery_features["n_prev_surgeries"]
+        .value_counts(dropna=False)
+        .sort_index()
+        .to_string()
     )
 
     # Export predictor datasets

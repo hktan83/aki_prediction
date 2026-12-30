@@ -362,14 +362,19 @@ def consolidate_mover_features():
         "Surgery"
     )
 
+    # Automatically retrieve all surgical predictors
     surgery_features = [
         col for col in raw.columns
-        if col.startswith("surgery_")
+        if col not in ID_COLUMNS
     ]
 
     if not surgery_features:
+        raise ValueError("Surgery: no predictors found")
+
+    # Prevent outcome labels entering the predictors
+    if set(surgery_features).intersection(OUTCOME_COLUMNS):
         raise ValueError(
-            "Surgery: no one-hot surgery_ predictors found"
+            "Surgery: unexpected outcome columns"
         )
 
     df_surgery_features = validate_source(
@@ -380,14 +385,32 @@ def consolidate_mover_features():
         surgery_features
     )
 
+    ################################
+    # Identify feature types
+    ################################
+
+    surgery_categories = [
+        col for col in surgery_features
+        if col.startswith("surgery_")
+    ]
+
+    surgery_numerical = [
+        col for col in surgery_features
+        if col not in surgery_categories
+    ]
+
+    ################################
+    # Validate surgical features
+    ################################
+
     check_binary(
         df_surgery_features,
-        surgery_features,
+        surgery_categories,
         "Surgery"
     )
 
     if (
-        df_surgery_features[surgery_features]
+        df_surgery_features[surgery_categories]
         .fillna(0)
         .sum(axis=1)
         .gt(1)
@@ -396,6 +419,16 @@ def consolidate_mover_features():
         raise ValueError(
             "Surgery: multiple active surgical categories"
         )
+
+    numeric_clean(
+        df_surgery_features,
+        surgery_numerical,
+        "Surgery"
+    )
+
+    ################################
+    # Merge surgical predictors
+    ################################
 
     df_preprocessed = merge_features(
         df_preprocessed,

@@ -269,8 +269,9 @@ TEST_RATIO = 0.15
 
 N_SPLITS = 3
 
-TARGET_COLUMN = "po_aki"
+PRIMARY_ID = "LOG_ID"
 GROUP_COLUMN = "MRN"
+TARGET_COLUMN = "po_aki"
 
 ID_COLUMNS = ["MRN", "LOG_ID"]
 
@@ -290,3 +291,14 @@ CSV_M_SPLIT = os.path.join(CACHE_PATH, "mover_split.csv")
 PARQUET_M_TRAIN = os.path.join(CACHE_PATH, "mover_train.parquet")
 PARQUET_M_VAL = os.path.join(CACHE_PATH, "mover_val.parquet")
 PARQUET_M_TEST = os.path.join(CACHE_PATH, "mover_test.parquet")
+
+
+
+###############################################################################
+# MOVER imputation
+###############################################################################
+
+PARQUET_M_TRAIN_IMPUTED = os.path.join(CACHE_PATH, "mover_train_imputed.parquet")
+PARQUET_M_VAL_IMPUTED = os.path.join(CACHE_PATH, "mover_val_imputed.parquet")
+PARQUET_M_TEST_IMPUTED = os.path.join(CACHE_PATH, "mover_test_imputed.parquet")
+JOBLIB_M_IMPUTER = os.path.join(CACHE_PATH, "mover_imputer.joblib")
