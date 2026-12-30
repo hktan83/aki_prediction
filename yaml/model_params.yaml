@@ -1,0 +1,13 @@
+###############################################################################
+# Machine learning model parameters
+###############################################################################
+
+logistic_regression:
+  enabled: true
+  params:
+    l1_ratio: 0.0
+    C: 1.0
+    solver: lbfgs
+    max_iter: 1000
+    class_weight: null
+    fit_intercept: true

@@ -258,29 +258,27 @@ HPHC_CREA_COLUMN_MAP = {
 
 
 ###############################################################################
-# MOVER model development
+# MOVER data management
 ###############################################################################
 
 RANDOM_STATE = 42
 
+# Dataset splitting
 TRAIN_RATIO = 0.80
 VAL_RATIO = 0.05
 TEST_RATIO = 0.15
 
-N_SPLITS = 3
-
+# Dataset identifiers
 PRIMARY_ID = "LOG_ID"
 GROUP_COLUMN = "MRN"
+
+ID_COLUMNS = [GROUP_COLUMN, PRIMARY_ID]
+
+# Outcome labels
+OUTCOME_COLUMNS = ["po_aki", "spo_aki", "po_akd", "denovo_akd"]
+
+# Primary prediction outcome
 TARGET_COLUMN = "po_aki"
-
-ID_COLUMNS = ["MRN", "LOG_ID"]
-
-OUTCOME_COLUMNS = [
-    "po_aki",
-    "spo_aki",
-    "po_akd",
-    "denovo_akd"
-]
 
 ###############################################################################
 # MOVER dataset splitting
@@ -319,3 +317,19 @@ PARQUET_M_TEST_SCALED = os.path.join(CACHE_PATH, "mover_test_scaled.parquet")
 
 # Fitted scalers
 JOBLIB_M_SCALER = os.path.join(CACHE_PATH, "mover_scaler.joblib")
+
+
+###############################################################################
+# MOVER model development
+###############################################################################
+
+# Model configuration
+MODEL_PARAMS_YAML = os.path.join(os.path.dirname(os.path.abspath(__file__)), "yaml", "model_params.yaml")
+
+# Model evaluation outputs
+CSV_M_CV_RESULTS = os.path.join(CACHE_PATH, "mover_cv_results.csv")
+CSV_M_MODEL_EVALUATION = os.path.join(CACHE_PATH, "mover_model_evaluation.csv")
+CSV_M_VAL_PREDICTIONS = os.path.join(CACHE_PATH, "mover_val_predictions.csv")
+
+# Fitted models
+JOBLIB_M_LOGISTIC_REGRESSION = os.path.join(CACHE_PATH, "mover_logistic_regression.joblib")
