@@ -1,7 +1,22 @@
 import pandas as pd
 import numpy as np
-from config import *
 import yaml
+import joblib
+
+from tqdm import tqdm
+from config import (
+    ID_COLUMNS,
+    OUTCOME_COLUMNS,
+    GROUP_COLUMN,
+    PRIMARY_ID,
+    PARQUET_M_PREPROCESSED,
+    PARQUET_M_TRAIN,
+    PARQUET_M_VAL,
+    PARQUET_M_TEST,
+    JOBLIB_M_IMPUTER,
+    CSV_M_SPLIT_CHARACTERISTICS,
+    CSV_M_SPLIT_MISSINGNESS
+)
 
 CHARACTERISTICS_COLUMNS = [
     'id', 'feature_name', 'full_name', 'category', 'domain',
@@ -486,3 +501,197 @@ def compute_waveform_missingness():
     print(f"Total waveform predictors: {len(df_missing)}")
 
     return df_missing
+
+
+
+###############################################################################
+# MOVER split characteristics
+###############################################################################
+
+def summarise_mover_splits():
+    """Summarise the original MOVER dataset and its partitions."""
+
+    ################################
+    # Load original datasets
+    ################################
+
+    datasets = {
+        "overall": pd.read_parquet(PARQUET_M_PREPROCESSED),
+        "train": pd.read_parquet(PARQUET_M_TRAIN),
+        "val": pd.read_parquet(PARQUET_M_VAL),
+        "test": pd.read_parquet(PARQUET_M_TEST)
+    }
+
+    ################################
+    # Identify features
+    ################################
+
+    imputers = joblib.load(JOBLIB_M_IMPUTER)
+
+    binary_columns = imputers["train"]["binary"]["columns"]
+
+    feature_columns = [
+        col for col in datasets["overall"].columns
+        if col not in ID_COLUMNS + OUTCOME_COLUMNS
+    ]
+
+    ################################
+    # Define categorical features
+    ################################
+
+    categorical_features = {
+        "SEX": [0, 1],
+        "ASA_RATING_C": [1, 2, 3, 4, 5],
+        "n_prev_surgeries": [0, 1, 2, 3, ">=4"]
+    }
+
+    sex_labels = {
+        0: "Female",
+        1: "Male"
+    }
+
+    characteristics = {}
+    missingness = {}
+
+    ################################
+    # Calculate cohort characteristics
+    ################################
+
+    for name, df in tqdm(
+        datasets.items(), desc="Summarising cohorts", unit="cohort"
+    ):
+
+        characteristics[name] = {
+            "Surgeries, n": df[PRIMARY_ID].nunique(),
+            "Patients, n": df[GROUP_COLUMN].nunique()
+        }
+
+        missingness[name] = {}
+
+        ################################
+        # Outcome distribution
+        ################################
+
+        for outcome in OUTCOME_COLUMNS:
+
+            n = int(df[outcome].sum())
+            pct = df[outcome].mean() * 100
+
+            characteristics[name][f"{outcome}, n (%)"] = f"{n:,} ({pct:.2f}%)"
+
+        ################################
+        # Feature characteristics
+        ################################
+
+        for feature in feature_columns:
+
+            values = df[feature].dropna()
+            n_valid = len(values)
+
+            missingness[name][feature] = round(df[feature].isna().mean() * 100, 2)
+
+            ################################
+            # Categorical features
+            ################################
+
+            if feature in categorical_features:
+
+                categories = categorical_features[feature]
+                n_counted = 0
+
+                for category in categories:
+
+                    if category == ">=4":
+                        n = int(values.ge(4).sum())
+                    else:
+                        n = int(values.eq(category).sum())
+
+                    n_counted += n
+
+                    category_label = sex_labels[category] if feature == "SEX" else category
+                    label = f"{feature}: {category_label}"
+
+                    if n_valid:
+                        pct = 100 * n / n_valid
+                        characteristics[name][label] = f"{n:,} ({pct:.2f}%)"
+                    else:
+                        characteristics[name][label] = "NA"
+
+                if n_counted != n_valid:
+                    raise ValueError(f"{feature}: unexpected categories in {name}")
+
+                continue
+
+            ################################
+            # Completely missing features
+            ################################
+
+            if values.empty:
+                characteristics[name][feature] = "NA"
+                continue
+
+            ################################
+            # Binary features
+            ################################
+
+            if feature in binary_columns:
+
+                n = int(values.eq(1).sum())
+                pct = 100 * n / n_valid
+
+                characteristics[name][feature] = f"{n:,} ({pct:.2f}%)"
+
+            ################################
+            # Numerical features
+            ################################
+
+            else:
+
+                values = pd.to_numeric(values, errors="raise")
+
+                median = values.median()
+                q1 = values.quantile(0.25)
+                q3 = values.quantile(0.75)
+
+                characteristics[name][feature] = f"{median:.2f} [{q1:.2f}, {q3:.2f}]"
+
+    ################################
+    # Compile summary DataFrames
+    ################################
+
+    df_characteristics = pd.DataFrame(characteristics)
+    df_missingness = pd.DataFrame(missingness)
+
+    df_characteristics.index.name = "feature_name"
+    df_missingness.index.name = "feature_name"
+
+    ################################
+    # Export results
+    ################################
+
+    df_characteristics.to_csv(CSV_M_SPLIT_CHARACTERISTICS)
+    df_missingness.to_csv(CSV_M_SPLIT_MISSINGNESS)
+
+    ################################
+    # Print results
+    ################################
+
+    print("\n" + "=" * 70)
+    print("MOVER SPLIT CHARACTERISTICS")
+    print("=" * 70)
+
+    print(df_characteristics.to_string())
+
+    print("\n" + "=" * 70)
+    print("MOVER SPLIT FEATURE MISSINGNESS (%)")
+    print("=" * 70)
+
+    print(df_missingness.to_string())
+
+    print(f"\nCharacteristics shape: {df_characteristics.shape}")
+    print(f"Missingness shape: {df_missingness.shape}")
+
+    print(f"\nExported: {CSV_M_SPLIT_CHARACTERISTICS}")
+    print(f"Exported: {CSV_M_SPLIT_MISSINGNESS}")
+
+    return df_characteristics, df_missingness

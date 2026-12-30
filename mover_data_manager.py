@@ -15,6 +15,7 @@ from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 from pathlib import Path
 from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import StandardScaler
 
 from mover_lab import LABORATORY_CODES
 from config import (
@@ -35,6 +36,10 @@ from config import (
     PARQUET_M_VAL_IMPUTED,
     PARQUET_M_TEST_IMPUTED,
     JOBLIB_M_IMPUTER,
+    PARQUET_M_TRAIN_SCALED,
+    PARQUET_M_VAL_SCALED,
+    PARQUET_M_TEST_SCALED,
+    JOBLIB_M_SCALER,
     OUTCOME_COLUMNS
 )
 
@@ -45,8 +50,8 @@ from config import (
 
 RUN_SPLIT = False
 RUN_SELECT_PREDICTORS = False
-RUN_IMPUTATION = True
-RUN_SCALING = False
+RUN_IMPUTATION = False
+RUN_SCALING = True
 
 
 ###############################################################################
@@ -567,6 +572,40 @@ def transform_imputer(X, imputers):
 
 
 
+###############################################################################
+# Feature standardisation
+###############################################################################
+
+def fit_scaler(X, continuous_columns):
+    """Fit Z-score standardisation parameters."""
+
+    values = X[continuous_columns].astype(float)
+
+    if not np.isfinite(values.to_numpy()).all():
+        raise ValueError("Invalid values before standardisation")
+
+    scaler = StandardScaler()
+    scaler.fit(values)
+
+    return {
+        "columns": continuous_columns,
+        "scaler": scaler
+    }
+
+
+def transform_scaler(X, settings):
+    """Apply standardisation to numerical features only."""
+
+    X_scaled = X.copy()
+
+    columns = settings["columns"]
+    scaler = settings["scaler"]
+
+    X_scaled[columns] = scaler.transform(X[columns].astype(float))
+
+    return X_scaled
+
+
 
 ###############################################################################
 # Main execution
@@ -693,5 +732,122 @@ if __name__ == "__main__":
             print(f"{name.capitalize()}: {len(columns)} ({strategy})")
 
         print(f"\nFitted imputers saved: {JOBLIB_M_IMPUTER}")
+
+        print("=" * 70)
+
+
+    if RUN_SCALING:
+
+        ################################
+        # Load imputation metadata
+        ################################
+
+        imputers = joblib.load(JOBLIB_M_IMPUTER)
+
+        continuous_columns = imputers["train"]["continuous"]["columns"]
+        binary_columns = imputers["train"]["binary"]["columns"]
+
+        ################################
+        # Define datasets
+        ################################
+
+        datasets = [
+            ("train", PARQUET_M_TRAIN_IMPUTED, PARQUET_M_TRAIN_SCALED),
+            ("val", PARQUET_M_VAL_IMPUTED, PARQUET_M_VAL_SCALED),
+            ("test", PARQUET_M_TEST_IMPUTED, PARQUET_M_TEST_SCALED)
+        ]
+
+        scalers = {}
+        summary = []
+
+        ################################
+        # Split-specific standardisation
+        ################################
+
+        for name, input_path, output_path in tqdm(
+            datasets, desc="Standardising datasets", unit="dataset"
+        ):
+
+            print(f"\nStandardising {name} dataset:")
+
+            df = pd.read_parquet(input_path)
+
+            X = df.drop(columns=ID_COLUMNS + OUTCOME_COLUMNS)
+
+            # Fit and transform independently for each split
+            scalers[name] = fit_scaler(X, continuous_columns)
+            X_scaled = transform_scaler(X, scalers[name])
+
+            ################################
+            # Validate standardisation
+            ################################
+
+            if X_scaled.isna().any().any():
+                raise ValueError(f"{name}: missing values detected")
+
+            if not X_scaled[binary_columns].equals(X[binary_columns]):
+                raise ValueError(f"{name}: binary features have changed")
+
+            means = X_scaled[continuous_columns].mean()
+            stds = X_scaled[continuous_columns].std(ddof=0)
+
+            scaler = scalers[name]["scaler"]
+            constant_features = scaler.var_ == 0
+
+            if not np.allclose(means, 0, atol=1e-8):
+                raise ValueError(f"{name}: standardised means are not zero")
+
+            expected_stds = np.sqrt(scaler.var_) / scaler.scale_
+
+            if not np.allclose(stds, expected_stds, atol=1e-8):
+                raise ValueError(f"{name}: unexpected standard deviations")
+
+            ################################
+            # Restore identifiers and outcomes
+            ################################
+
+            df_scaled = pd.concat(
+                [df[ID_COLUMNS], X_scaled, df[OUTCOME_COLUMNS]], axis=1
+            )
+
+            ################################
+            # Export standardised dataset
+            ################################
+
+            df_scaled.to_parquet(output_path, index=False)
+
+            print(f"Exported: {output_path}")
+            print(f"Shape: {df_scaled.shape}")
+
+            summary.append({
+                "dataset": name,
+                "surgeries": len(df_scaled),
+                "predictors": X_scaled.shape[1],
+                "standardised": len(continuous_columns),
+                "binary": len(binary_columns),
+                "constant": int(constant_features.sum()),
+                "missing": int(X_scaled.isna().sum().sum()),
+                "max_abs_mean": means.abs().max()
+            })
+
+        ################################
+        # Save fitted scalers
+        ################################
+
+        joblib.dump(scalers, JOBLIB_M_SCALER)
+
+        ################################
+        # Final summary
+        ################################
+
+        df_scaling_summary = pd.DataFrame(summary).round(8)
+
+        print("\n" + "=" * 70)
+        print("MOVER SPLIT-SPECIFIC STANDARDISATION SUMMARY")
+        print("=" * 70)
+
+        print(df_scaling_summary.to_string(index=False))
+
+        print(f"\nFitted scalers saved: {JOBLIB_M_SCALER}")
 
         print("=" * 70)

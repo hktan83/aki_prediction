@@ -293,7 +293,6 @@ PARQUET_M_VAL = os.path.join(CACHE_PATH, "mover_val.parquet")
 PARQUET_M_TEST = os.path.join(CACHE_PATH, "mover_test.parquet")
 
 
-
 ###############################################################################
 # MOVER imputation
 ###############################################################################
@@ -302,3 +301,21 @@ PARQUET_M_TRAIN_IMPUTED = os.path.join(CACHE_PATH, "mover_train_imputed.parquet"
 PARQUET_M_VAL_IMPUTED = os.path.join(CACHE_PATH, "mover_val_imputed.parquet")
 PARQUET_M_TEST_IMPUTED = os.path.join(CACHE_PATH, "mover_test_imputed.parquet")
 JOBLIB_M_IMPUTER = os.path.join(CACHE_PATH, "mover_imputer.joblib")
+
+###############################################################################
+# MOVER split characteristics
+###############################################################################
+
+CSV_M_SPLIT_CHARACTERISTICS = os.path.join(CACHE_PATH, "mover_split_characteristics.csv")
+CSV_M_SPLIT_MISSINGNESS = os.path.join(CACHE_PATH, "mover_split_missingness.csv")
+
+###############################################################################
+# MOVER feature standardisation
+###############################################################################
+# Standardised datasets
+PARQUET_M_TRAIN_SCALED = os.path.join(CACHE_PATH, "mover_train_scaled.parquet")
+PARQUET_M_VAL_SCALED = os.path.join(CACHE_PATH, "mover_val_scaled.parquet")
+PARQUET_M_TEST_SCALED = os.path.join(CACHE_PATH, "mover_test_scaled.parquet")
+
+# Fitted scalers
+JOBLIB_M_SCALER = os.path.join(CACHE_PATH, "mover_scaler.joblib")
